@@ -1670,6 +1670,10 @@ impl Worker {
             return Err(RESP_ERR_INVALID_PARAMETER);
         }
         self.blob(id)?.mapped = Some((offset, map.len));
+        debug!(
+            "virtio-gpu: blob {id} mapped at {offset:#x}, {:#x} bytes, caching {}",
+            map.len, map.caching
+        );
         Ok(map.caching)
     }
 
