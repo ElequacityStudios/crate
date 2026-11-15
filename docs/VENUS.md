@@ -4,6 +4,36 @@ In progress, split between two sessions (see [Who does what](#who-does-what)).
 All of it stays on local `venus` branches. Nothing is pushed to origin or
 merged to main without the owner's explicit go-ahead.
 
+## Paused (2026-11-15)
+
+The owner paused Venus here. The roadmap of what is left lives in the app's
+`venus` branch, docs/VENUS.md (crate-ios a86945e). This branch ends at this
+commit. Both are local only, and both `main` branches were checked clean of
+Venus. The engine's share of what is left:
+
+- **A code review by several reviewers** of this branch's changes against
+  main (28 files, about 4,300 lines added). Each reviewer gets one dimension:
+  - correctness against the VIRTIO 1.3 spec;
+  - concurrency and memory safety: blob mapping, the host window, and
+    unmapping while CPUs still hold translations;
+  - error paths, a lost GPU among them;
+  - the clean-room record.
+  Findings are checked before anything is fixed.
+- **An engine efficiency review.** Measure first, then look at:
+  - the GPU thread's fence poll (`FENCE_POLL`, 500 µs, in
+    virtio/gpu/mod.rs);
+  - blob map and unmap cost on hvf and jit;
+  - the fixed ~3-4 ms per frame vkmark shows whatever the scene;
+  - guest `vn_relax` sleeps against host wakeups.
+- **A CI workflow that builds Venus from the upstream pins**, in the app's
+  repository: it checks out the pinned virglrenderer and MoltenVK commits,
+  applies the patches, builds the libraries, and fails when a patch stops
+  applying. The engine's part would be a job that runs the ignored GPU tests
+  in crates/crate-host/src/virgl.rs against those libraries.
+- Carried over from below: part 4's import of Venus images (an engine device
+  feature only if that design needs one), and zero-copy scanout if a frame
+  cost from the Duo calls for it.
+
 ## Goal
 
 Vulkan programs in a Linux guest run on the device's GPU through Venus, the
