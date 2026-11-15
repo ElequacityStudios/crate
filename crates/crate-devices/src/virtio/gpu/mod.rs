@@ -336,6 +336,7 @@ impl Gpu {
                     features: 0,
                     retiring: VecDeque::new(),
                     control_waiting: false,
+                    read_error: None,
                     trace: std::env::var_os("CRATE_GPU_TRACE").is_some(),
                 };
                 worker.run();
@@ -659,6 +660,9 @@ struct Worker {
     retiring: VecDeque<Retiring>,
     /// The control queue has requests that wait for `retiring` to empty.
     control_waiting: bool,
+    /// The last error reading the scanout back, so a lasting one is said
+    /// once.
+    read_error: Option<String>,
     /// CRATE_GPU_TRACE: log every control command.
     trace: bool,
 }
@@ -1366,13 +1370,20 @@ impl Worker {
                     return;
                 };
                 let end = start + (area.height as usize - 1) * stride + row;
-                if let Err(e) = renderer.read(
+                let read = renderer.read(
                     scanout.resource,
                     area,
                     &mut scanout.screen[start..end],
                     stride as u32,
-                ) {
-                    warn!("virtio-gpu: reading resource {}: {e}", scanout.resource);
+                );
+                // Said once while it lasts: a lost GPU fails every frame.
+                match read {
+                    Ok(()) => self.read_error = None,
+                    Err(e) if self.read_error.as_ref() != Some(&e) => {
+                        warn!("virtio-gpu: reading resource {}: {e}", scanout.resource);
+                        self.read_error = Some(e);
+                    }
+                    Err(_) => {}
                 }
             }
         }
