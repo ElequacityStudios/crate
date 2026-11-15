@@ -1,7 +1,8 @@
 # Venus: guest Vulkan on the host's GPU
 
-A plan, not started. It lives on the local `venus` branch and is not to be
-merged or pushed without the owner's go-ahead.
+In progress, split between two sessions (see [Who does what](#who-does-what)).
+All of it stays on local `venus` branches. Nothing is pushed to origin or
+merged to main without the owner's explicit go-ahead.
 
 ## Goal
 
@@ -46,12 +47,12 @@ What stays:
 
 | Piece | Exists | Ours |
 |---|---|---|
-| Guest driver (Mesa's Venus, `libvulkan_virtio`) | Since Mesa 21.1; Debian 13's `mesa-vulkan-drivers` ships it for arm64 | Add it to the guest images. Check that it accepts a MoltenVK host unpatched |
+| Guest driver (Mesa's Venus, `libvulkan_virtio`) | Since Mesa 21.1; Debian 13's `mesa-vulkan-drivers` ships it for arm64 | Install it in locally built test images (part 3). Check that it accepts a MoltenVK host unpatched |
 | Guest kernel | 5.16 or newer has every parameter Venus needs | Nothing |
 | crate's virtio-gpu | virgl and 2D; no blob resources, no shared memory region, one fence timeline | Part 1 |
 | virglrenderer's Venus renderer | On upstream main, not yet released: Mac hosts (build, MoltenVK through the loader, Metal memory sharing) and an in-process "thread" render-server mode | Build a pinned main commit with Venus on (part 2) |
 | Memory sharing on iOS | Not upstream | Part 2: ours to design |
-| MoltenVK | 1.4.2, built today | Maybe a newer one (see open questions) |
+| MoltenVK | 1.4.2, built today. Upstream's Mac memory sharing needs MoltenVK's pull request 2834, merged 2026-09-24, after 1.4.2 | Build a pinned MoltenVK main commit |
 | A Vulkan program's window on the desktop | No | Part 4 |
 
 ## Work
@@ -111,12 +112,17 @@ implementation to map memory.
   - Leave Venus off on devices that cannot afford it. This ties in with the
     old-phone work.
 
-### Part 3: guest images
+### Part 3: guest images, built locally
 
-- Install Mesa's Venus driver and `vulkan-tools` (`vulkaninfo`, `vkcube`) in
-  each image. Check Ubuntu's and Arch's packages as well as Debian's.
-- Whether the Venus driver needs anything for a MoltenVK host is an open
-  question: an earlier Mac setup by others used a patched Mesa.
+- **First levels.** Installing Mesa's Venus driver and `vulkan-tools`
+  (`vulkaninfo`, `vkcube`) into a test guest is enough.
+- **Then local images.** Build images with them locally, and test them on the
+  Mac harness and the devices. Check Ubuntu's and Arch's packages as well as
+  Debian's.
+- **The images repository last.** Change it only to publish, once everything
+  else passes, and only with the owner's go-ahead.
+- **Open question.** Does the Venus driver need anything for a MoltenVK host?
+  An earlier Mac setup by others used a patched Mesa.
 
 ### Part 4: a Vulkan program's window on the desktop
 
@@ -138,12 +144,30 @@ blob) belongs here too, and helps OpenGL desktops as well.
   requests are neither read nor used until they merge: !1617 (iOS), !1618
   (Metal textures), !1586 (extension emulation), !1696 (shared-memory
   external memory). Nothing comes from other apps' repositories or patches.
-- **Mesa, MoltenVK and ANGLE:** upstream code, as today.
+- **Mesa, MoltenVK and ANGLE:** upstream code that is merged, as today. A pull
+  request still open upstream is treated like an open merge request above.
+- **Both sessions follow these rules.** Anything found to come from an
+  off-limits source is removed.
+- **Nothing leaves this Mac.** Nothing is pushed to origin, nothing is merged
+  to main, and no images are published without the owner's explicit
+  go-ahead.
+
+## Who does what
+
+| Work | Session | Where |
+|---|---|---|
+| Part 1, the engine, and this file | The session that wrote the engine ("crate library") | `~/Repos/crate-wt/venus`, crate's local `venus` branch |
+| Part 2: virglrenderer and MoltenVK from pinned main commits, for the Mac harness and the iOS app; iOS memory sharing | The crate-ios session | `~/Repos/crate-ios-wt/venus`, crate-ios's local `venus` branch |
+| Part 3 (local images) and the level 2 baseline (the CTS natively on MoltenVK) | The crate-ios session | Local builds only |
+| Part 4 | Both: the engine's blob scanout and display export; the host libraries' interop | Both branches |
+
+Neither session edits the other's worktree. Status and hand-offs go in
+`venus-status.md` in the sessions' shared notes folder.
 
 ## Tests
 
-Written first. Venus is done when every level passes on the Mac harness, on
-`hvf` and on `jit`, and on an iPhone.
+Written first. Venus is done when every level passes on the Mac harness (on
+`hvf` and on `jit`), on the iPhone Duo and on the iPad Pro (M4).
 
 ### Level 0: the engine, in unit tests
 
@@ -178,14 +202,14 @@ These run in `crate-devices`' virtio-gpu tests, with a fake renderer.
 - Run the subset natively on MoltenVK on the Mac. That is the baseline.
 - **Pass:** every test that passes natively passes in the guest, on `hvf` and
   on `jit`. Tests that fail natively are listed and excluded.
-- Then a smaller subset on the iPhone. Pass: no failures beyond the Mac
-  guest's.
+- Then a smaller subset on the Duo and the iPad. Pass: no failures beyond the
+  Mac guest's.
 
 ### Level 3: windows
 
 - `vkcube`, on Wayland and on X11, shows in a window on Xfce (labwc) and on
   GNOME. It draws the right frames, compared by screenshot.
-- It runs at 60 frames a second on the iPhone Duo.
+- It runs at 60 frames a second on the Duo and the iPad.
 - Resize, minimize and close it 20 times without a crash or a leak.
 
 ### Level 4: programs
@@ -213,15 +237,14 @@ These run in `crate-devices`' virtio-gpu tests, with a fake renderer.
 | # | Step | Passes |
 |---|---|---|
 | V1 | Engine (part 1) on the Mac harness, with upstream's Mac host support | Levels 0-2 on `hvf` and `jit` |
-| V2 | iOS memory sharing (part 2) and the images (part 3) | Levels 1-2 on the Duo |
-| V3 | Windows on the desktop (part 4) | Level 3, Mac then Duo |
+| V2 | iOS memory sharing (part 2) and locally built images (part 3) | Levels 1-2 on the Duo and the iPad |
+| V3 | Windows on the desktop (part 4) | Level 3, Mac then the devices |
 | V4 | Programs and robustness | Levels 4-5 |
+| V5 | Publishing: the images repository, merges and releases | Only with the owner's go-ahead |
 
 ## Open questions
 
 - Which virglrenderer main commit to pin, and whether 1.4 is released first.
-- Upstream's Mac memory sharing needs a MoltenVK change: is it merged, and in
-  which release?
 - Does Mesa's Venus driver accept a MoltenVK host unpatched?
 - Under `hvf`, are MoltenVK's mappable allocations 16 KiB aligned?
 - The memory budget, and which devices Venus is on for by default.
