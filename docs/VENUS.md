@@ -1,0 +1,229 @@
+# Venus: guest Vulkan on the host's GPU
+
+A plan, not started. It lives on the local `venus` branch and is not to be
+merged or pushed without the owner's go-ahead.
+
+## Goal
+
+Vulkan programs in a Linux guest run on the device's GPU through Venus, the
+virtio-gpu protocol that carries Vulkan commands from a guest to the host's
+Vulkan driver. On an iPhone, an iPad or a Mac that driver is MoltenVK, on
+Metal. Today's OpenGL path, virgl through ANGLE, stays as it is and runs beside
+Venus. A program's choice of API decides which path it takes.
+
+The work is done when every test under [Tests](#tests) passes. The tests are
+written before the work.
+
+## Today and with Venus
+
+    today, an OpenGL program               with Venus, a Vulkan program
+    guest program (OpenGL)                 guest program (Vulkan)
+    Mesa's virgl driver                    Mesa's Venus driver
+    virtio-gpu (crate)                     virtio-gpu (crate), with shared memory
+    virglrenderer, replayed as GLES        virglrenderer, replayed as Vulkan
+    ANGLE, GLES to Vulkan                  (no ANGLE)
+    MoltenVK, Vulkan to Metal              MoltenVK, Vulkan to Metal
+    Metal                                  Metal
+    frame read back and copied             frame shared, no copy (see part 4)
+
+What Venus brings:
+
+- **Vulkan in the guest on the GPU.** Today the guest's only Vulkan is
+  lavapipe, on the CPU.
+- **One translation instead of four.** A shader arrives as SPIR-V and
+  MoltenVK translates it once.
+- **Shared memory.** The guest writes straight into memory the GPU uses.
+
+What stays:
+
+- **MoltenVK's feature set.** There are no geometry shaders and no transform
+  feedback, so OpenGL keeps the virgl path. Zink on Venus would stop at about
+  OpenGL 2.1.
+- **Commands still cross into the host.** Each one is replayed there, and the
+  guest's own CPU work still runs through the translator.
+
+## What exists and what is ours
+
+| Piece | Exists | Ours |
+|---|---|---|
+| Guest driver (Mesa's Venus, `libvulkan_virtio`) | Since Mesa 21.1; Debian 13's `mesa-vulkan-drivers` ships it for arm64 | Add it to the guest images. Check that it accepts a MoltenVK host unpatched |
+| Guest kernel | 5.16 or newer has every parameter Venus needs | Nothing |
+| crate's virtio-gpu | virgl and 2D; no blob resources, no shared memory region, one fence timeline | Part 1 |
+| virglrenderer's Venus renderer | On upstream main, not yet released: Mac hosts (build, MoltenVK through the loader, Metal memory sharing) and an in-process "thread" render-server mode | Build a pinned main commit with Venus on (part 2) |
+| Memory sharing on iOS | Not upstream | Part 2: ours to design |
+| MoltenVK | 1.4.2, built today | Maybe a newer one (see open questions) |
+| A Vulkan program's window on the desktop | No | Part 4 |
+
+## Work
+
+### Part 1: the engine (crate)
+
+From the VIRTIO 1.3 specification's GPU device and MMIO transport sections,
+and virglrenderer's public API, which `crate-host` already uses.
+
+- **A shared memory region on virtio-mmio.** The transport's shared memory
+  registers report "none" today. The GPU gets one region, the host-visible
+  one: a window in guest physical address space. The window costs guest
+  physical space, not host address space, so on `jit` it does not eat into an
+  iPhone's 7.5 GiB.
+- **Features.** Offer `VIRTIO_GPU_F_RESOURCE_BLOB` and
+  `VIRTIO_GPU_F_CONTEXT_INIT` when the renderer offers the Venus capability
+  set, and the region with them.
+- **Commands.**
+  - Context creation that names a capability set.
+  - `RESOURCE_CREATE_BLOB`, guest-memory blobs and host blobs.
+  - `RESOURCE_MAP_BLOB` and `RESOURCE_UNMAP_BLOB` into the window.
+  - `SET_SCANOUT_BLOB`, for part 4.
+  - Fences per context ring (`VIRTIO_GPU_FLAG_INFO_RING_IDX`). Each ring
+    retires in order, and rings do not wait on each other.
+- **The renderer interface** (`crate-core::gpu::Renderer`). Context creation
+  with a capability set, blob creation, map and unmap returning a host span
+  and its caching, fences on rings, and exporting a resource for display.
+  `crate-host`'s virglrenderer loader gains the matching calls and starts
+  virglrenderer with Venus.
+- **Guest accesses to the window.**
+  - On `jit`, a guest page in the window resolves to whatever host span the
+    renderer mapped there. The TLB already holds a host address per guest
+    page, so the host's 16 KiB pages and the guest's 4 KiB ones meet only in
+    the bookkeeping.
+  - On `hvf` (Mac), each mapping becomes a hypervisor mapping, which needs
+    16 KiB alignment of the host memory.
+  - Unmap must drop every CPU's TLB entries for the range.
+- **The C API.** A way to ask for Venus, for example a new `crate_gpu`
+  value. Fine under the 0.x draft.
+
+This is the hardest part of the engine work, and Mesa's documentation warns
+that Venus leans on behaviour the Vulkan specification leaves to the
+implementation to map memory.
+
+### Part 2: host libraries (the iOS app's frameworks, and the Mac harness)
+
+- **virglrenderer** from a pinned upstream main commit, with Venus on and the
+  thread render-server mode, since iOS apps cannot start helper processes.
+  The same build serves the Mac harness.
+- **Memory sharing on iOS.**
+  - For each Vulkan allocation the guest maps, the renderer must hand the
+    engine a host span it can map.
+  - Upstream does this one way on Linux (file descriptors) and another way on
+    Mac (Metal). iOS needs its own, which we design ourselves.
+- **Memory budget.**
+  - Measure the app's footprint with Venus loaded.
+  - Leave Venus off on devices that cannot afford it. This ties in with the
+    old-phone work.
+
+### Part 3: guest images
+
+- Install Mesa's Venus driver and `vulkan-tools` (`vulkaninfo`, `vkcube`) in
+  each image. Check Ubuntu's and Arch's packages as well as Debian's.
+- Whether the Venus driver needs anything for a MoltenVK host is an open
+  question: an earlier Mac setup by others used a patched Mesa.
+
+### Part 4: a Vulkan program's window on the desktop
+
+Desktops draw with OpenGL through virgl. A Vulkan program's swapchain images
+are blob resources made by Venus, which the compositor imports to draw the
+window. The host must let virgl's GL context read an image that Venus
+created.
+
+ANGLE and Venus both run on MoltenVK here, so the two can meet at Metal
+objects. The design is open. Display without the readback (scanout from a
+blob) belongs here too, and helps OpenGL desktops as well.
+
+## Clean-room rules for this work
+
+- **Engine:** the VIRTIO specification, virglrenderer's public API and Mesa's
+  Venus documentation, as [PROVENANCE.md](PROVENANCE.md) requires. No
+  hypervisor's or other VM's code.
+- **virglrenderer:** merged upstream code may be read and used. Open merge
+  requests are neither read nor used until they merge: !1617 (iOS), !1618
+  (Metal textures), !1586 (extension emulation), !1696 (shared-memory
+  external memory). Nothing comes from other apps' repositories or patches.
+- **Mesa, MoltenVK and ANGLE:** upstream code, as today.
+
+## Tests
+
+Written first. Venus is done when every level passes on the Mac harness, on
+`hvf` and on `jit`, and on an iPhone.
+
+### Level 0: the engine, in unit tests
+
+These run in `crate-devices`' virtio-gpu tests, with a fake renderer.
+
+- Blob, context-init and the shared memory region are offered only when the
+  renderer offers Venus. With virgl or 2D alone, nothing changes from today.
+- The transport reports the region's base and length.
+- Context creation picks the named capability set and refuses an unknown one.
+- Blob creation, map and unmap succeed for valid requests and fail cleanly
+  for invalid ones: a mapping outside the window, a double map, a map of a
+  resource that does not exist, an unmap of one that was never mapped.
+- Fences on two rings retire independently, each in order.
+- A device reset frees every context, resource and mapping.
+- Malformed commands get error responses, never a panic. These cases are
+  fuzzed.
+
+### Level 1: a guest smoke test (Mac harness)
+
+- The guest kernel reports blob resources, host-visible memory and context
+  init.
+- `vulkaninfo --summary` lists the Venus device with the host GPU's name.
+- A compute shader writes a 64 MiB buffer the guest maps and reads back. The
+  checksum matches on `hvf` and on `jit`.
+
+### Level 2: conformance against the host driver
+
+- Build the Khronos Vulkan CTS (`deqp-vk`) for macOS and for arm64 Linux, and
+  run it with `deqp-runner`.
+- Choose a subset that runs in reasonable time, starting from `api`,
+  `memory`, `compute`, `synchronization` and `draw`.
+- Run the subset natively on MoltenVK on the Mac. That is the baseline.
+- **Pass:** every test that passes natively passes in the guest, on `hvf` and
+  on `jit`. Tests that fail natively are listed and excluded.
+- Then a smaller subset on the iPhone. Pass: no failures beyond the Mac
+  guest's.
+
+### Level 3: windows
+
+- `vkcube`, on Wayland and on X11, shows in a window on Xfce (labwc) and on
+  GNOME. It draws the right frames, compared by screenshot.
+- It runs at 60 frames a second on the iPhone Duo.
+- Resize, minimize and close it 20 times without a crash or a leak.
+
+### Level 4: programs
+
+- Blender 5 on its Vulkan backend opens, orbits the default scene and opens a
+  demo file, with the EEVEE viewport.
+- Godot 4 opens its project manager and runs a 3D demo.
+- A `vkmark` score is recorded on the Mac harness and on the Duo.
+
+### Level 5: regression and robustness
+
+- The OpenGL path is unchanged: Xfce, GNOME and Hyprland desktops draw, and
+  Chrome's WebGL runs at 60 frames a second.
+- Ten stops and starts with a Vulkan program running cause no crash, and the
+  app's footprint does not grow.
+- Killing a Vulkan program mid-frame leaves the desktop running, and so does
+  resetting the guest's GPU.
+- Without Venus (a device it is turned off on, or MoltenVK missing), the guest
+  sees no Venus capability and virgl works as before.
+- The app's footprint with Venus is measured on the Duo and an iPhone 16 and
+  stays within a budget set in V2.
+
+## Order
+
+| # | Step | Passes |
+|---|---|---|
+| V1 | Engine (part 1) on the Mac harness, with upstream's Mac host support | Levels 0-2 on `hvf` and `jit` |
+| V2 | iOS memory sharing (part 2) and the images (part 3) | Levels 1-2 on the Duo |
+| V3 | Windows on the desktop (part 4) | Level 3, Mac then Duo |
+| V4 | Programs and robustness | Levels 4-5 |
+
+## Open questions
+
+- Which virglrenderer main commit to pin, and whether 1.4 is released first.
+- Upstream's Mac memory sharing needs a MoltenVK change: is it merged, and in
+  which release?
+- Does Mesa's Venus driver accept a MoltenVK host unpatched?
+- Under `hvf`, are MoltenVK's mappable allocations 16 KiB aligned?
+- The memory budget, and which devices Venus is on for by default.
+- Whether the guest images turn Venus on by themselves or the app's settings
+  do.
