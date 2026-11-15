@@ -260,3 +260,49 @@ fn passes_keys_and_the_pointer_on() {
     );
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn closing_frees_its_addresses_ends_clients_and_lets_go_of_the_machine() {
+    let server = VncServer::new("crate test", 4, 2);
+    let machine = Arc::new(Recorder::default());
+    server.attach(machine.clone(), machine.clone());
+    let path = socket_path("close");
+    server.listen_unix(&path).unwrap();
+    // A port nothing listens on.
+    let address = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    server.listen_tcp(address).unwrap();
+    let (mut c, _, _) = TestClient::connect(&path);
+    let mut tcp = TcpStream::connect(address).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut version = [0u8; 12];
+    tcp.read_exact(&mut version).unwrap();
+
+    server.close();
+    let mut byte = [0u8; 1];
+    assert!(
+        matches!(c.s.read(&mut byte), Ok(0) | Err(_)),
+        "the client's connection ends"
+    );
+    assert!(
+        matches!(tcp.read(&mut byte), Ok(0) | Err(_)),
+        "and one still in the handshake"
+    );
+    assert!(!path.exists(), "the socket is gone");
+    drop(TcpListener::bind(address).expect("the port is free again at once"));
+    // The clients' threads let go of what they borrowed as they end.
+    for _ in 0..100 {
+        if Arc::strong_count(&machine) == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(Arc::strong_count(&machine), 1, "the machine is let go of");
+    assert!(
+        server.listen_unix(&path).is_err(),
+        "a closed server stays closed"
+    );
+    server.close();
+}

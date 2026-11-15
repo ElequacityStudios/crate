@@ -16,21 +16,25 @@
 //! Every client has two threads: one reads its messages, the other waits for
 //! an update request and something to send. It listens on a Unix socket or a
 //! TCP port; it is meant for the app's own use, and has no authentication, so
-//! TCP should stay on the loopback address.
+//! TCP should stay on the loopback address. Closing it, as freeing its
+//! machine does, stops both.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crate_core::display::{
     BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, DisplayControl, DisplaySink, Frame, InputSink,
     POINTER_MAX, Rect,
 };
-use crate_core::{Error, Result, debug, info};
+use crate_core::{Error, Result, debug, info, warn};
 
 pub mod keysym;
 
@@ -164,10 +168,29 @@ struct Shared {
     changed: Condvar,
     connected: AtomicUsize,
     machine: Mutex<Machine>,
+    /// Set by `close`: listeners stop, and new connections are turned away.
+    closing: AtomicBool,
+    /// A handle on each connection, to end it when the server closes.
+    streams: Mutex<HashMap<u64, Box<dyn Stream>>>,
+    next_stream: AtomicU64,
 }
 
 pub struct VncServer {
     shared: Arc<Shared>,
+    listeners: Mutex<Vec<Listener>>,
+}
+
+/// A listening socket's thread, and the address that wakes it from `accept`.
+struct Listener {
+    address: Address,
+    thread: JoinHandle<()>,
+}
+
+enum Address {
+    /// The socket's path, and its device and inode, to tell it from one
+    /// another server has put there since.
+    Unix(PathBuf, (u64, u64)),
+    Tcp(SocketAddr),
 }
 
 impl VncServer {
@@ -188,7 +211,11 @@ impl VncServer {
                 changed: Condvar::new(),
                 connected: AtomicUsize::new(0),
                 machine: Mutex::default(),
+                closing: AtomicBool::new(false),
+                streams: Mutex::default(),
+                next_stream: AtomicU64::new(0),
             }),
+            listeners: Mutex::default(),
         })
     }
 
@@ -207,41 +234,154 @@ impl VncServer {
     /// Serves clients on a Unix socket at `path`, replacing whatever is there;
     /// only this user may connect.
     pub fn listen_unix(&self, path: &Path) -> Result<()> {
+        let mut listeners = self.listeners.lock().unwrap();
+        self.open()?;
         let _ = std::fs::remove_file(path);
         let listener = UnixListener::bind(path)
             .map_err(|e| Error::io(format!("listening on {}", path.display()), e))?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| Error::io(format!("restricting {}", path.display()), e))?;
+        let made = std::fs::metadata(path)
+            .map_err(|e| Error::io(format!("looking at {}", path.display()), e))?;
         info!("VNC on {}", path.display());
         let shared = self.shared.clone();
-        spawn("crate-vnc-listen", move || {
-            for stream in listener.incoming().flatten() {
-                if let Ok(writer) = stream.try_clone() {
-                    serve(&shared, Box::new(stream), Box::new(writer));
+        let thread = spawn("crate-vnc-listen", move || {
+            for stream in listener.incoming() {
+                if shared.closing.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(stream) = stream else {
+                    // Out of descriptors, say: not a reason to spin.
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                };
+                if let (Ok(writer), Ok(closer)) = (stream.try_clone(), stream.try_clone()) {
+                    serve(
+                        &shared,
+                        Box::new(stream),
+                        Box::new(writer),
+                        Box::new(closer),
+                    );
                 }
             }
-        })
+        })?;
+        listeners.push(Listener {
+            address: Address::Unix(path.into(), (made.dev(), made.ino())),
+            thread,
+        });
+        Ok(())
     }
 
     /// Serves clients on a TCP address, such as 127.0.0.1:5905.
     pub fn listen_tcp(&self, address: SocketAddr) -> Result<()> {
+        let mut listeners = self.listeners.lock().unwrap();
+        self.open()?;
         let listener = TcpListener::bind(address)
             .map_err(|e| Error::io(format!("listening on {address}"), e))?;
-        info!("VNC on {address}");
+        let bound = listener
+            .local_addr()
+            .map_err(|e| Error::io(format!("listening on {address}"), e))?;
+        info!("VNC on {bound}");
         let shared = self.shared.clone();
-        spawn("crate-vnc-listen", move || {
-            for stream in listener.incoming().flatten() {
+        let thread = spawn("crate-vnc-listen", move || {
+            for stream in listener.incoming() {
+                if shared.closing.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(stream) = stream else {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                };
                 let _ = stream.set_nodelay(true);
-                if let Ok(writer) = stream.try_clone() {
-                    serve(&shared, Box::new(stream), Box::new(writer));
+                if let (Ok(writer), Ok(closer)) = (stream.try_clone(), stream.try_clone()) {
+                    serve(
+                        &shared,
+                        Box::new(stream),
+                        Box::new(writer),
+                        Box::new(closer),
+                    );
                 }
             }
-        })
+        })?;
+        listeners.push(Listener {
+            address: Address::Tcp(bound),
+            thread,
+        });
+        Ok(())
+    }
+
+    fn open(&self) -> Result<()> {
+        if self.shared.closing.load(Ordering::Acquire) {
+            return Err(Error::InvalidArgument("the VNC server is closed".into()));
+        }
+        Ok(())
+    }
+
+    /// Stops listening, ends every client's connection and lets go of the
+    /// machine, as when the machine is freed. Returns once nothing listens,
+    /// so the addresses can be used again at once. Later calls do nothing.
+    pub fn close(&self) {
+        let listeners = {
+            let mut listeners = self.listeners.lock().unwrap();
+            if self.shared.closing.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            std::mem::take(&mut *listeners)
+        };
+        for listener in listeners {
+            // A connection of our own wakes the thread from accept, to see it
+            // should stop. A socket path another server has taken since is
+            // not ours to connect to: that thread is left waiting.
+            let woke = match &listener.address {
+                Address::Unix(path, made) => {
+                    let ours =
+                        std::fs::symlink_metadata(path).is_ok_and(|m| (m.dev(), m.ino()) == *made);
+                    let woke = ours && UnixStream::connect(path).is_ok();
+                    if ours {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    woke
+                }
+                Address::Tcp(address) => {
+                    TcpStream::connect_timeout(&reachable(*address), Duration::from_secs(1)).is_ok()
+                }
+            };
+            if woke {
+                let _ = listener.thread.join();
+            } else {
+                warn!("VNC: could not stop a listener; it stays until the process ends");
+            }
+        }
+        for (_, stream) in self.shared.streams.lock().unwrap().drain() {
+            stream.shut();
+        }
+        *self.shared.machine.lock().unwrap() = Machine::default();
+        self.shared.changed.notify_all();
     }
 
     /// How many clients are connected.
     pub fn clients(&self) -> usize {
         self.shared.connected.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for VncServer {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Where to connect to reach a listener bound to `address`: the loopback
+/// address for one bound to every address.
+fn reachable(address: SocketAddr) -> SocketAddr {
+    match address.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => {
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), address.port())
+        }
+        IpAddr::V6(ip) if ip.is_unspecified() => {
+            SocketAddr::new(Ipv6Addr::LOCALHOST.into(), address.port())
+        }
+        _ => address,
     }
 }
 
@@ -280,11 +420,10 @@ impl DisplaySink for VncServer {
     }
 }
 
-fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> Result<()> {
+fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name(name.into())
         .spawn(body)
-        .map(|_| ())
         .map_err(|e| Error::NoMemory(format!("a VNC thread: {e}")))
 }
 
@@ -311,9 +450,33 @@ struct Client {
     desktop_size: std::sync::atomic::AtomicBool,
 }
 
-fn serve(shared: &Arc<Shared>, reader: Box<dyn Stream>, writer: Box<dyn Stream>) {
+/// A connection's handle in `Shared::streams`, taken out when its thread ends.
+struct Registered<'a>(&'a Shared, u64);
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        self.0.streams.lock().unwrap().remove(&self.1);
+    }
+}
+
+fn serve(
+    shared: &Arc<Shared>,
+    reader: Box<dyn Stream>,
+    writer: Box<dyn Stream>,
+    closer: Box<dyn Stream>,
+) {
+    let key = shared.next_stream.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut streams = shared.streams.lock().unwrap();
+        if shared.closing.load(Ordering::Acquire) {
+            reader.shut();
+            return;
+        }
+        streams.insert(key, closer);
+    }
     let shared = shared.clone();
     let _ = spawn("crate-vnc-client", move || {
+        let _registered = Registered(&shared, key);
         let mut reader = reader;
         let mut writer = writer;
         // Active from now, so the frame asked for arrives before the client
@@ -611,7 +774,7 @@ fn pointer_event(shared: &Shared, state: &mut InputState, mask: u8, x: u16, y: u
 fn wait_fresh(shared: &Shared) -> std::sync::MutexGuard<'_, Screen> {
     let patience = std::time::Instant::now() + std::time::Duration::from_millis(500);
     let mut screen = shared.screen.lock().unwrap();
-    while !screen.fresh {
+    while !screen.fresh && !shared.closing.load(Ordering::Acquire) {
         let now = std::time::Instant::now();
         if now >= patience {
             break;

@@ -120,6 +120,16 @@ impl DisplaySink for AppDisplay {
     }
 }
 
+impl AppDisplay {
+    /// Stops the display's VNC server, if it has one: its listeners, its
+    /// clients and its hold on the machine.
+    pub(crate) fn close(&self) {
+        if let Some(vnc) = &self.vnc {
+            vnc.close();
+        }
+    }
+}
+
 /// The displays' sinks and the virt machine's descriptions of them.
 pub(crate) fn build(config: &Config) -> (Vec<Arc<AppDisplay>>, Vec<DisplayConfig>) {
     let mut sinks = Vec::new();
@@ -158,8 +168,19 @@ pub(crate) fn build(config: &Config) -> (Vec<Arc<AppDisplay>>, Vec<DisplayConfig
     (sinks, displays)
 }
 
-/// Starts the displays' VNC servers, now that their machine exists.
+/// Starts the displays' VNC servers, now that their machine exists. If one
+/// cannot listen, none goes on.
 pub(crate) fn serve(sinks: &[Arc<AppDisplay>], virt: &VirtMachine) -> Result<(), Status> {
+    let served = listen(sinks, virt);
+    if served.is_err() {
+        for sink in sinks {
+            sink.close();
+        }
+    }
+    served
+}
+
+fn listen(sinks: &[Arc<AppDisplay>], virt: &VirtMachine) -> Result<(), Status> {
     for sink in sinks {
         let (Some(vnc), Some(control)) = (&sink.vnc, virt.display(sink.index as usize)) else {
             continue;
