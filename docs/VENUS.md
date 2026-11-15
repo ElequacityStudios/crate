@@ -156,6 +156,19 @@ blob) belongs here too, and helps OpenGL desktops as well.
   frame at 1280x800, and 2.7 ms (9.7 ms at worst) at 2560x1600. Both hold 60
   frames a second. Zero-copy display is not needed on the M3. Whether it is
   needed on the devices waits for the same number from the Duo.
+- **On GNOME's Wayland every Vulkan frame is copied by the guest's CPU**
+  (part 2, Ubuntu with Mesa 26.2.4):
+  - `vkcube --wsi wayland` and all 13 `vkmark` scenes run through Venus.
+    But `vkmark` scores 32 (25 to 40 ms a frame), against about 250 in an
+    X11 window on Arch's Xfce.
+  - The presents go through `wl_shm`: Mesa's Wayland WSI doesn't use the
+    compositor's dma-buf interface, though mutter offers it.
+  - So the work here is mutter's virgl context importing Venus images,
+    which is guest Mesa's and the host libraries'. Scanout without the
+    readback only removes the last copy, after the guest's.
+  - Open: does `vkcube` in X11 on Xfce present through DRI3 dma-bufs, or
+    through the same CPU path? If DRI3, the import already works, and
+    Wayland is a question of formats and modifiers.
 - **The engine already does what this needs:**
   - It hands blobs to any context that attaches them.
   - It shows guest blobs on the scanout.
@@ -325,6 +338,16 @@ The compute check's checksum is ab28c3e20353c800 on both.
   - Every blob in those runs was mapped cached, so the guest and host
     agree on the memory type.
 
+**Level 4, started by part 2 (Ubuntu guest, Mesa 26.2.4):**
+
+- **Blender 5.0.1 runs only on llvmpipe.** The default EEVEE render took 3
+  minutes.
+  - Its Vulkan backend refuses Venus: it needs geometry shaders, logic ops
+    and `VK_EXT_provoking_vertex`, all missing from MoltenVK.
+  - Its OpenGL backend wants 4.3 core. The guest's virgl on ANGLE gives 2.1
+    compatibility and ES 3.1.
+- **`vkmark` on GNOME's Wayland scores 32**: see part 4.
+
 **Level 5, started on the Mac harness (Arch guest, Mesa 26.2.7):**
 
 - **Ten stops and starts in one process**, through the C API (`crate-boot
@@ -361,13 +384,54 @@ The compute check's checksum is ab28c3e20353c800 on both.
   ANGLE's VkEvent barriers off. Neither timed out, so the A/B decides
   nothing. The timeout is rarer than one per ten minutes under load; the
   one seen came early in a machine's life.
-- **A guest's vkCreateInstance fails now and then (part 2).** It's the
-  render server: creating the new context's ring memory fails because the
-  server's `sendmsg`, passing that memory's descriptor, returns EINVAL.
+- **A lost GPU then crashed at the guest's power-off (fixed in 3f959f0).**
+  A two-machine `jit` soak lost the GPU again at minute 2. OpenGL turned off
+  as above, but the power-off destroyed Xorg's virgl context, and that
+  crashed in OpenGL.framework's `glDeleteBuffers`.
+  - Why: after a loss every context switch fails, and ANGLE's display
+    answers no query. libepoxy then finds no EGL context and looks up any
+    GL function it hasn't used before in the system's OpenGL, which has no
+    context either.
+  - Functions it had already looked up kept going to ANGLE and only failed.
+    That's why 45 minutes of GL errors never crashed.
+  - Now, once the GPU is lost, nothing reaches virglrenderer's GL code:
+    - virgl contexts, and resources OpenGL may hold, are kept and never
+      destroyed.
+    - Submissions, host blobs, maps and capability sets of virgl are
+      refused.
+    - virgl ring fences retire at once.
+    - A reset destroys only the Venus contexts.
+  - The ignored test now leaves no context current after the loss, as a
+    real loss does. Without the fix it crashes the same way.
+  - Part 2 also points the Mac harness's libepoxy at ANGLE instead of the
+    system's OpenGL, as the iOS build already does (crate-ios `venus`
+    7767ef5).
+- **Part 2 found what makes the desktop lose OpenGL** (crate-ios `venus`
+  c6ec02a). A GPU timeout anywhere, such as a guest's Vulkan job running
+  past iOS's watchdog (about 20 s on the Duo), makes Metal discard other
+  work in flight too, ANGLE's included. MoltenVK then marks that device
+  lost as well.
+  - With `MVK_CONFIG_RESUME_LOST_DEVICE=1`, the desktop loses those frames
+    and keeps going. The app sets it, and crate-boot does too unless told
+    otherwise (bb8af74).
+  - The cost: a guest Vulkan program whose work was killed gets wrong
+    results instead of `VK_ERROR_DEVICE_LOST`.
+  - What triggers the Mac's timeouts is still open.
+- **A guest's vkCreateInstance failed now and then (fixed in part 2,
+  crate-ios `venus` 63d6c0b).** The render server's `sendmsg`, passing the
+  new context's ring memory, returned EINVAL.
   - It happened 15 times in about 10,360 runs of the compute check with two
-    machines running at once, and none in about 3,800 with one.
-  - Not the engine: crate's descriptors stay at 61 to 70 through a 6-minute
-    soak.
+    machines running at once, and none in about 3,800 with one. crate's
+    descriptors stayed at 61 to 70 through a 6-minute soak.
+  - The cause was a race in macOS's kernel. The render server sent each new
+    context's socket to the proxy and closed its own copy at once, so for a
+    moment the message in flight was the only reference. The kernel's
+    collection of passed sockets, which runs whenever a Unix socket closes,
+    could then flush the socket while the proxy was receiving it.
+  - The fix keeps the server's copy until the context goes. On two `jit`
+    machines it took failures from 67 in 1,499 to 0 in 3,407 (part 2's A/B,
+    with tracing). Here, two 45-minute soaks had 0 failures in 29,936
+    checks.
 - **The `jit` keeps freed memory.** After a machine is freed, `jit`
   leaves 236 to 378 MB of large allocations in the footprint. They're
   freed, but the allocator keeps them dirty, and it stops growing at about
