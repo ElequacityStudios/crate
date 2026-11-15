@@ -36,7 +36,7 @@ use crate_core::gpu::{
     Blob, BlobMap, Box3d, CAPSET_VENUS, CAPSET_VIRGL, CAPSET_VIRGL2, Capset, HostSlice,
     MAP_CACHE_CACHED, Renderer, RendererFactory, RendererResult, Resource3d, Timeline, Transfer,
 };
-use crate_core::{Error, Result, debug, info, warn};
+use crate_core::{Error, Result, debug, error, info, warn};
 
 /// A renderer for a virtio-gpu, made on the GPU's thread: OpenGL ES.
 pub fn factory() -> RendererFactory {
@@ -503,10 +503,11 @@ extern "C" fn log_message(level: c_int, message: *const c_char, _: *mut c_void) 
     // SAFETY: virglrenderer passes a C string.
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let text = text.trim_end();
-    // virgl_log_level_flags: debug, info, warning, error.
+    // virgl_log_level_flags: debug (0), info, warning, error.
     match level {
-        3 => warn!("virglrenderer: {text}"),
-        2 => info!("virglrenderer: {text}"),
+        3.. => error!("virglrenderer: {text}"),
+        2 => warn!("virglrenderer: {text}"),
+        1 => info!("virglrenderer: {text}"),
         _ => debug!("virglrenderer: {text}"),
     }
 }
