@@ -14,12 +14,15 @@
  * --display adds a screen with a keyboard and a tablet, seen through --vnc;
  * with --frames the app's own callback takes frames too, and counts them.
  * --runs N boots the machine again, in the same process, each time the guest
- * powers off, as an app does when the user starts it again. --later-modes
+ * powers off, as an app does when the user starts it again; SIGUSR1 kills the
+ * running machine, as an app's stop button does, and the next run starts too.
+ * After each run the process's footprint goes to stderr. --later-modes
  * T:WxH,... offers the display new modes T seconds after the first start, as
  * an app does when the phone rotates; it may be given more than once.
  */
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -206,6 +209,40 @@ static int app_region(size_t size, void **exec, void **write) {
 }
 #endif
 
+/* Kills the running machine on each SIGUSR1, which main blocks in every
+   thread for this one to wait for. `live` is the machine while it may be
+   killed, under its own lock, as the console's lock is taken on crate's
+   threads. */
+static pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
+static crate_machine *live;
+static int killed;
+
+static void *killer(void *arg) {
+    sigset_t *set = arg;
+    for (;;) {
+        int sig;
+        if (sigwait(set, &sig) != 0) return NULL;
+        pthread_mutex_lock(&live_lock);
+        if (live && crate_machine_state(live) == CRATE_STATE_RUNNING) {
+            killed = 1;
+            fprintf(stderr, "crate-boot: killing the machine\n");
+            crate_machine_kill(live);
+        }
+        pthread_mutex_unlock(&live_lock);
+    }
+}
+
+/* The process's footprint in MiB, as iOS counts it against an app's limit. */
+static double footprint(void) {
+#ifdef __APPLE__
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS)
+        return info.phys_footprint / 1048576.0;
+#endif
+    return 0;
+}
+
 static void check(crate_status status, const char *what) {
     if (status != CRATE_OK) {
         fprintf(stderr, "crate-boot: %s: %s (status %d)\n", what, crate_last_error(), status);
@@ -217,7 +254,7 @@ static const char usage[] =
     "usage: crate-boot --kernel PATH [--initrd PATH] [--disk PATH] [--cmdline S]\n"
     "                  [--cpus N] [--memory MIB] [--forward HOSTPORT:GUESTPORT]...\n"
     "                  [--backend auto|jit|hvf] [--jit-size MIB] [--app-region MIB]\n"
-    "                  [--virtio-console] [--display 2d|virgl [--modes WxH,...]\n"
+    "                  [--virtio-console] [--display 2d|virgl|venus [--modes WxH,...]\n"
     "                  [--vnc unix:PATH|tcp:HOST:PORT] [--frames]\n"
     "                  [--later-modes SECONDS:WxH,...]...] [--runs N]\n";
 
@@ -284,6 +321,13 @@ int main(int argc, char **argv) {
         return 1;
     }
     crate_set_log_callback(log_message, NULL, CRATE_LOG_INFO);
+    static sigset_t usr1;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &usr1, NULL);
+    pthread_t kill_thread;
+    pthread_create(&kill_thread, NULL, killer, &usr1);
+    pthread_detach(kill_thread);
     /* SIGPIPE is left as it is, as in an app that does not ignore it: crate
        must not raise it, even when a forwarded connection's other end has
        gone. */
@@ -293,6 +337,7 @@ int main(int argc, char **argv) {
         tail[0] = 0;
         frames = 0;
         frame_width = frame_height = 0;
+        killed = 0;
         if (runs > 1) fprintf(stderr, "crate-boot: run %u of %u\n", run, runs);
 
         crate_config *config = crate_config_new("virt");
@@ -337,7 +382,9 @@ int main(int argc, char **argv) {
         if (display) {
             crate_display_callbacks screen = {.size = sizeof screen, .frame = frame};
             uint32_t index;
-            crate_gpu gpu = !strcmp(display, "virgl") ? CRATE_GPU_VIRGL : CRATE_GPU_2D;
+            crate_gpu gpu = !strcmp(display, "virgl")   ? CRATE_GPU_VIRGL
+                            : !strcmp(display, "venus") ? CRATE_GPU_VENUS
+                                                        : CRATE_GPU_2D;
             check(crate_config_add_display(config, gpu, &screen, &index), "display");
             if (modes) {
                 crate_display_mode list[45];
@@ -351,6 +398,9 @@ int main(int argc, char **argv) {
         check(crate_config_set_state_callback(config, state_changed, NULL), "state callback");
 
         check(crate_machine_create(config, &machine), "create");
+        pthread_mutex_lock(&live_lock);
+        live = machine;
+        pthread_mutex_unlock(&live_lock);
         crate_config_free(config);
         fprintf(stderr, "crate-boot: created in %.2f s\n", now() - started);
         check(crate_machine_start(machine), "start");
@@ -373,9 +423,15 @@ int main(int argc, char **argv) {
         if (display) fprintf(stderr, "crate-boot: %lu frames to the app\n", frames);
         /* The state callback has reported the stop by the time wait returns. */
         double freeing = now();
+        pthread_mutex_lock(&live_lock);
+        live = NULL;
+        pthread_mutex_unlock(&live_lock);
         crate_machine_free(machine);
-        fprintf(stderr, "crate-boot: freed in %.2f s\n", now() - freeing);
-        if (run >= runs || stop_reason != CRATE_STOP_POWER_OFF) break;
+        fprintf(stderr, "crate-boot: freed in %.2f s, footprint %.0f MiB\n", now() - freeing,
+                footprint());
+        if (run >= runs) break;
+        if (stop_reason != CRATE_STOP_POWER_OFF && !(stop_reason == CRATE_STOP_KILLED && killed))
+            break;
     }
     switch (stop_reason) {
     case CRATE_STOP_POWER_OFF:
