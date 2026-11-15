@@ -16,7 +16,9 @@
  * --runs N boots the machine again, in the same process, each time the guest
  * powers off, as an app does when the user starts it again; SIGUSR1 kills the
  * running machine, as an app's stop button does, and the next run starts too.
- * After each run the process's footprint goes to stderr. --later-modes
+ * After each run the process's footprint goes to stderr, and with
+ * --stop-between the process stops itself (SIGSTOP) for a tool such as
+ * footprint or heap to look at; SIGCONT goes on. --later-modes
  * T:WxH,... offers the display new modes T seconds after the first start, as
  * an app does when the phone rotates; it may be given more than once.
  */
@@ -256,7 +258,7 @@ static const char usage[] =
     "                  [--backend auto|jit|hvf] [--jit-size MIB] [--app-region MIB]\n"
     "                  [--virtio-console] [--display 2d|virgl|venus [--modes WxH,...]\n"
     "                  [--vnc unix:PATH|tcp:HOST:PORT] [--frames]\n"
-    "                  [--later-modes SECONDS:WxH,...]...] [--runs N]\n";
+    "                  [--later-modes SECONDS:WxH,...]...] [--runs N] [--stop-between]\n";
 
 int main(int argc, char **argv) {
     const char *kernel = NULL, *initrd = NULL, *cmdline = "console=ttyAMA0";
@@ -265,7 +267,7 @@ int main(int argc, char **argv) {
     unsigned forwards[8][2];
     int nforwards = 0;
     unsigned cpus = 1, memory = 1024, jit_size = 0, region = 0, virtio = 0, own_frames = 0;
-    unsigned runs = 1;
+    unsigned runs = 1, stop_between = 0;
     const char *display = NULL, *modes = NULL, *vnc = NULL;
     crate_cpu_backend backend = CRATE_CPU_AUTO;
     for (int i = 1; i < argc; i++) {
@@ -276,6 +278,10 @@ int main(int argc, char **argv) {
         }
         if (!strcmp(a, "--frames")) {
             own_frames = 1;
+            continue;
+        }
+        if (!strcmp(a, "--stop-between")) {
+            stop_between = 1;
             continue;
         }
         if (!v) {
@@ -429,6 +435,10 @@ int main(int argc, char **argv) {
         crate_machine_free(machine);
         fprintf(stderr, "crate-boot: freed in %.2f s, footprint %.0f MiB\n", now() - freeing,
                 footprint());
+        if (stop_between) {
+            fprintf(stderr, "crate-boot: stopped between runs (pid %d)\n", (int)getpid());
+            raise(SIGSTOP);
+        }
         if (run >= runs) break;
         if (stop_reason != CRATE_STOP_POWER_OFF && !(stop_reason == CRATE_STOP_KILLED && killed))
             break;
