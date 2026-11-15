@@ -356,6 +356,18 @@ The compute check's checksum is ab28c3e20353c800 on both.
     error. So the command buffer that timed out was probably waiting for
     something submitted late or never. It happened once in 17 `jit` runs
     and in none of 10 on `hvf`.
+- **The trigger is still open after an A/B.** Two 30-minute `jit` soaks ran
+  side by side with `vkcube` and the compute loop: one as it is, one with
+  ANGLE's VkEvent barriers off. Neither timed out, so the A/B decides
+  nothing. The timeout is rarer than one per ten minutes under load; the
+  one seen came early in a machine's life.
+- **A guest's vkCreateInstance fails now and then (part 2).** It's the
+  render server: creating the new context's ring memory fails because the
+  server's `sendmsg`, passing that memory's descriptor, returns EINVAL.
+  - It happened 15 times in about 10,360 runs of the compute check with two
+    machines running at once, and none in about 3,800 with one.
+  - Not the engine: crate's descriptors stay at 61 to 70 through a 6-minute
+    soak.
 - **The `jit` keeps freed memory.** After a machine is freed, `jit`
   leaves 236 to 378 MB of large allocations in the footprint. They're
   freed, but the allocator keeps them dirty, and it stops growing at about

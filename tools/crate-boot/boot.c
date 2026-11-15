@@ -258,7 +258,8 @@ static const char usage[] =
     "                  [--backend auto|jit|hvf] [--jit-size MIB] [--app-region MIB]\n"
     "                  [--virtio-console] [--display 2d|virgl|venus [--modes WxH,...]\n"
     "                  [--vnc unix:PATH|tcp:HOST:PORT] [--frames]\n"
-    "                  [--later-modes SECONDS:WxH,...]...] [--runs N] [--stop-between]\n";
+    "                  [--later-modes SECONDS:WxH,...]...] [--runs N] [--stop-between]\n"
+    "                  [--debug]\n";
 
 int main(int argc, char **argv) {
     const char *kernel = NULL, *initrd = NULL, *cmdline = "console=ttyAMA0";
@@ -268,6 +269,7 @@ int main(int argc, char **argv) {
     int nforwards = 0;
     unsigned cpus = 1, memory = 1024, jit_size = 0, region = 0, virtio = 0, own_frames = 0;
     unsigned runs = 1, stop_between = 0;
+    crate_log_level log_level = CRATE_LOG_INFO;
     const char *display = NULL, *modes = NULL, *vnc = NULL;
     crate_cpu_backend backend = CRATE_CPU_AUTO;
     for (int i = 1; i < argc; i++) {
@@ -282,6 +284,10 @@ int main(int argc, char **argv) {
         }
         if (!strcmp(a, "--stop-between")) {
             stop_between = 1;
+            continue;
+        }
+        if (!strcmp(a, "--debug")) {
+            log_level = CRATE_LOG_DEBUG;
             continue;
         }
         if (!v) {
@@ -326,7 +332,7 @@ int main(int argc, char **argv) {
                 CRATE_API_VERSION_MAJOR, CRATE_API_VERSION_MINOR, crate_api_version());
         return 1;
     }
-    crate_set_log_callback(log_message, NULL, CRATE_LOG_INFO);
+    crate_set_log_callback(log_message, NULL, log_level);
     static sigset_t usr1;
     sigemptyset(&usr1);
     sigaddset(&usr1, SIGUSR1);
