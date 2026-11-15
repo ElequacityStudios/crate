@@ -276,8 +276,29 @@ Mesa 25.0.7:
 | 1: the kernel sees blobs, host-visible memory and context init | pass | pass |
 | 1: `vulkaninfo` lists "Virtio-GPU Venus (Apple M3)" | pass | pass |
 | 1: `tools/venus-check`, 64 MiB written by a compute shader and checked through the mapping | pass, 0.8 s | pass, 1.4 s, ten times over |
+| 2: the 25,559-case CTS subset against MoltenVK natively (10,556 pass there) | pass: 0 broken, 2,664 hidden | pass: 0 broken, 2,664 hidden |
+| 3: `vkcube` in an Xfce window (Arch guest, Mesa 26.2.7) | 88 fps | 2000 frames in 8.4 s; 80 rounds of resize, minimize, restore and close; no footprint growth over 60 runs and 15 killed mid-frame |
 
 The compute check's checksum is ab28c3e20353c800 on both.
+
+**Level 2's guest results (Debian 13 guest, Mesa 25.0.7):**
+
+- **Both backends:** Pass 7914, Fail 15, Crash 167, NotSupported 17463, in
+  about 1,050 s. The native run took 602 s.
+- **Fails and crashes:** every Fail and Crash is a case that fails or isn't
+  supported natively.
+  - 140 crashes fail natively, MoltenVK's own: buffer-layout cases.
+  - 27 crashes are natively NotSupported: integer builtins in tessellation
+    evaluation shaders. Venus offers something there that MoltenVK alone
+    doesn't. That's for part 2 to check.
+- **Hidden by Venus:** 2,664 cases pass natively but are NotSupported in
+  the guest, because this Mesa's Venus offers less than MoltenVK does.
+- **A flaky first run:** the first `hvf` run had 9 failures, all image
+  clears over layers.
+  - None came back: not in reruns of those 9 alone, nor in the 913-case
+    image_clearing group, nor in a second full run.
+  - Every blob in those runs was mapped cached, so the guest and host
+    agree on the memory type.
 
 - **The engine's part:** the commands, the window, and the translator's
   posted TLB flushes are in `be3b471`.
