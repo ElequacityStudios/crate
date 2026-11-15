@@ -1454,3 +1454,49 @@ impl Inner {
         unsafe { (self.virgl.virgl_renderer_reset)() };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Against a real virglrenderer with Venus and a Vulkan driver, which
+    /// CRATE_VIRGLRENDERER and CRATE_EGL name (and DYLD_LIBRARY_PATH finds
+    /// MoltenVK for): `cargo test -p crate-host -- --ignored venus`.
+    #[test]
+    #[ignore]
+    fn venus_starts_with_its_capability_set_contexts_and_ring_fences() {
+        let mut r = Virgl::new(true).expect("virglrenderer");
+        eprintln!("{}", r.description());
+        let capsets = r.capsets();
+        eprintln!("{capsets:?}");
+        let venus = capsets
+            .iter()
+            .find(|c| c.id == CAPSET_VENUS)
+            .expect("a Venus capability set");
+        let mut caps = vec![0u8; venus.max_size as usize];
+        r.fill_capset(CAPSET_VENUS, venus.max_version, &mut caps);
+        assert!(caps.iter().any(|&b| b != 0), "filled");
+        r.create_context_of(1, CAPSET_VENUS, b"smoke")
+            .expect("a Venus context");
+        assert!(r.create_context_of(2, 99, b"no").is_err());
+        let ring = Timeline::Ring {
+            context: 1,
+            ring: 0,
+        };
+        r.create_fence(7, 1, ring).expect("a ring fence");
+        r.create_fence(8, 1, ring).expect("another");
+        let start = std::time::Instant::now();
+        let mut retired = Vec::new();
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            retired.extend(r.poll());
+            if retired.contains(&(ring, 8)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        eprintln!("retired {retired:?}");
+        assert!(retired.contains(&(ring, 8)), "the later fence retires");
+        r.destroy_context(1);
+        r.reset();
+    }
+}
