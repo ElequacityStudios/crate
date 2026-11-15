@@ -21,6 +21,9 @@
  * footprint or heap to look at; SIGCONT goes on. --later-modes
  * T:WxH,... offers the display new modes T seconds after the first start, as
  * an app does when the phone rotates; it may be given more than once.
+ *
+ * Like the app, it has MoltenVK keep its devices after a GPU timeout
+ * (MVK_CONFIG_RESUME_LOST_DEVICE=1, unless already set; 0 shows the losses).
  */
 #include <errno.h>
 #include <pthread.h>
@@ -272,6 +275,11 @@ int main(int argc, char **argv) {
     crate_log_level log_level = CRATE_LOG_INFO;
     const char *display = NULL, *modes = NULL, *vnc = NULL;
     crate_cpu_backend backend = CRATE_CPU_AUTO;
+    /* A GPU timeout anywhere, such as a guest's Vulkan job running too long,
+     * makes Metal throw away other work in flight too, ANGLE's included.
+     * MoltenVK would then lose ANGLE's device, and the desktop its OpenGL.
+     * The app keeps the device; so does this, before MoltenVK loads. */
+    setenv("MVK_CONFIG_RESUME_LOST_DEVICE", "1", 0);
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--virtio-console")) {
