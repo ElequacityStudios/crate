@@ -289,8 +289,20 @@ The compute check's checksum is ab28c3e20353c800 on both.
   supported natively.
   - 140 crashes fail natively, MoltenVK's own: buffer-layout cases.
   - 27 crashes are natively NotSupported: integer builtins in tessellation
-    evaluation shaders. Venus offers something there that MoltenVK alone
-    doesn't. That's for part 2 to check.
+    evaluation shaders with isolines. Part 2 found why (crate-ios `venus`
+    336b655):
+    - MoltenVK's portability subset says `tessellationIsolines` is false.
+      Venus's protocol (1.1.3) has no portability subset, so the guest
+      can't be told, and MoltenVK fails the pipeline.
+    - Guest Venus creates pipelines without waiting for the result. Its next
+      bind names an object the host never made, so the render server ends
+      the context. Any pipeline MoltenVK can't build does the same.
+    - On Apple hosts the guest then hung on a later Mesa. virglrenderer's
+      proxy never saw the dead context's socket close: it polls with no
+      events asked for, and macOS reports POLLHUP only with POLLIN. Part 2
+      patches that. Debian's Mesa gave up after about 3.5 s, hence Crash.
+    - Nothing in the engine changes. Its fence polling is what lets the
+      proxy retire a dead context's fences.
 - **Hidden by Venus:** 2,664 cases pass natively but are NotSupported in
   the guest, because this Mesa's Venus offers less than MoltenVK does.
 - **A flaky first run:** the first `hvf` run had 9 failures, all image
