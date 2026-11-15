@@ -1,0 +1,21 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// Fills a buffer with a value only its index gives, for vk-checksum.c to
+// check from the CPU: 256 x 256 workgroups of 256, one word each.
+#version 450
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer Words {
+    uint words[];
+};
+layout(push_constant) uniform Seed {
+    uint seed;
+};
+
+void main() {
+    uint i = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u
+        + gl_LocalInvocationID.x;
+    uint v = i * 2654435761u ^ seed;
+    words[i] = v ^ (v >> 15);
+}
