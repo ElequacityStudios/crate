@@ -242,11 +242,38 @@ These run in `crate-devices`' virtio-gpu tests, with a fake renderer.
 | V4 | Programs and robustness | Levels 4-5 |
 | V5 | Publishing: the images repository, merges and releases | Only with the owner's go-ahead |
 
+## Results so far
+
+On the Mac harness (an M3, macOS 26.5), with virglrenderer main 01637fc,
+ANGLE and MoltenVK main 5189f8d from part 2, and a Debian 13 guest with
+Mesa 25.0.7:
+
+| Level | `hvf` | `jit` |
+|---|---|---|
+| 0: crate-devices' virtio-gpu tests, fuzzing included | pass | pass |
+| 1: the kernel sees blobs, host-visible memory and context init | pass | pass |
+| 1: `vulkaninfo` lists "Virtio-GPU Venus (Apple M3)" | pass | pass |
+| 1: `tools/venus-check`, 64 MiB written by a compute shader and checked through the mapping | pass, 0.8 s | pass, 1.4 s, ten times over |
+
+The compute check's checksum is ab28c3e20353c800 on both.
+
+- **The engine's part:** the commands, the window, and the translator's
+  posted TLB flushes are in `be3b471`.
+- **A real virglrenderer:** `cargo test -p crate-host -- --ignored venus`
+  checks Venus against one.
+- **The desktop:** its OpenGL context reports "Illegal resource 2" now and
+  then, with the same counts with Venus off. It comes with the new
+  libraries or the image, not with Venus, and the screen still draws.
+  Level 5 looks into it.
+
 ## Open questions
 
 - Which virglrenderer main commit to pin, and whether 1.4 is released first.
-- Does Mesa's Venus driver accept a MoltenVK host unpatched?
-- Under `hvf`, are MoltenVK's mappable allocations 16 KiB aligned?
+- **Answered:** Mesa's Venus driver accepts a MoltenVK host unpatched.
+  Debian's 25.0.7 package works.
+- **Answered:** under `hvf`, mappings work with the 4 KiB IPA granule that
+  macOS 26 offers. crate turns it on for a VM with a window, and level 1's
+  allocations mapped. On older macOS a mapping needs 16 KiB alignment.
 - The memory budget, and which devices Venus is on for by default.
 - Whether the guest images turn Venus on by themselves or the app's settings
   do.
