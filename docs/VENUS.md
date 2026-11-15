@@ -135,6 +135,28 @@ ANGLE and Venus both run on MoltenVK here, so the two can meet at Metal
 objects. The design is open. Display without the readback (scanout from a
 blob) belongs here too, and helps OpenGL desktops as well.
 
+**What stands in the way, found on the Mac harness (2026-11-15):**
+
+- **Debian 13's Mesa (25.0.7) has no swapchain on Venus here.**
+  - With Venus on, KDE's Plasma desktop still draws on virgl.
+  - But `vkcube` stops at "failed to find the VK_KHR_swapchain extension".
+  - That Mesa offers swapchains only when the host's Vulkan driver has
+    `VK_EXT_external_memory_dma_buf`, drm format modifiers, foreign queues
+    and sync-fd semaphore import. MoltenVK has none of these.
+- **Mesa 25.2 drops the dma-buf condition**: "venus: expose WSI on
+  renderer without dma-buf support", 06f5d1a1.
+- **Mesa 26.2 drops the semaphore one**: "venus: relax SYNC_FD semaphore
+  import requirement for WSI", d11d7e2c.
+- **So level 3 needs a guest with Mesa 26.2 or later.** That is part 3's.
+- **Then the compositor's virgl context must import the images.** It has to
+  read swapchain images that a Venus context made, which is the host
+  libraries' interop.
+- **The engine already does what this needs:**
+  - It hands blobs to any context that attaches them.
+  - It shows guest blobs on the scanout.
+  - It reads a host blob's pixels through the window while the guest has it
+    mapped.
+
 ## Clean-room rules for this work
 
 - **Engine:** the VIRTIO specification, virglrenderer's public API and Mesa's
