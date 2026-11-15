@@ -166,9 +166,24 @@ blob) belongs here too, and helps OpenGL desktops as well.
   - So the work here is mutter's virgl context importing Venus images,
     which is guest Mesa's and the host libraries'. Scanout without the
     readback only removes the last copy, after the guest's.
-  - Open: does `vkcube` in X11 on Xfce present through DRI3 dma-bufs, or
-    through the same CPU path? If DRI3, the import already works, and
-    Wayland is a question of formats and modifiers.
+- **X11 copies too, so no desktop imports Venus images yet** (part 2,
+  traced on Xfce). `vkcube` exports no dma-buf and uses no shared memory.
+  Each present is a plain `xcb_put_image` over the X socket. That's fast
+  enough on an uncomposited Xfce (about 250 in `vkmark`), but it's a CPU
+  copy on every desktop.
+  - The cause comes before any compositor: guest Venus offers neither
+    `VK_EXT_external_memory_dma_buf` nor `VK_EXT_image_drm_format_modifier`,
+    since MoltenVK has no dma-buf. So Mesa's X11 and Wayland WSI both take
+    the software path.
+  - The likely host route is IOSurface. MoltenVK can back images with one
+    and export it (`VK_EXT_metal_objects`), and ANGLE can import one
+    (`EGL_ANGLE_iosurface_client_buffer`).
+  - The guest side is open: Venus would have to offer dma-buf for
+    blob-backed memory, and vrend would have to import a Venus blob that
+    isn't a dma-buf. Part 2 scopes it from merged upstream code first.
+  - The engine already passes the attaches and blobs this needs. A new
+    device feature would be the engine's only part, if the design needs
+    one.
 - **The engine already does what this needs:**
   - It hands blobs to any context that attaches them.
   - It shows guest blobs on the scanout.
