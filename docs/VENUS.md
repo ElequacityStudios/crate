@@ -151,6 +151,11 @@ blob) belongs here too, and helps OpenGL desktops as well.
 - **Then the compositor's virgl context must import the images.** It has to
   read swapchain images that a Venus context made, which is the host
   libraries' interop.
+- **The readback, measured (Mac harness, `hvf`, Xfce, `glxgears -fullscreen`
+  over virgl):** reading the scanout back with `glReadPixels` takes 1.0 ms a
+  frame at 1280x800, and 2.7 ms (9.7 ms at worst) at 2560x1600. Both hold 60
+  frames a second. Zero-copy display is not needed on the M3. Whether it is
+  needed on the devices waits for the same number from the Duo.
 - **The engine already does what this needs:**
   - It hands blobs to any context that attaches them.
   - It shows guest blobs on the scanout.
@@ -305,12 +310,66 @@ The compute check's checksum is ab28c3e20353c800 on both.
       proxy retire a dead context's fences.
 - **Hidden by Venus:** 2,664 cases pass natively but are NotSupported in
   the guest, because this Mesa's Venus offers less than MoltenVK does.
+- **On a newer Mesa (Arch, Mesa 26.2.7, `hvf`, run by part 2):** 0 broken,
+  and only 341 hidden. Pass 10245, Fail 15, Crash 98, Timeout 82.
+  - Every Fail, Crash and Timeout fails or is NotSupported natively too.
+  - All 82 timeouts came before part 2's fix for dead contexts (above).
+  - The hidden cases are VK_KHR_maintenance8 and 9, which this Mesa's Venus
+    doesn't offer yet, though the protocol and MoltenVK have them. Plus 4
+    external_memory_host cases, which the renderer keeps for itself. None is
+    a gap in the host.
 - **A flaky first run:** the first `hvf` run had 9 failures, all image
   clears over layers.
   - None came back: not in reruns of those 9 alone, nor in the 913-case
     image_clearing group, nor in a second full run.
   - Every blob in those runs was mapped cached, so the guest and host
     agree on the memory type.
+
+**Level 5, started on the Mac harness (Arch guest, Mesa 26.2.7):**
+
+- **Ten stops and starts in one process**, through the C API (`crate-boot
+  --display venus --runs 10`), each with `vkcube` on the desktop and the
+  compute check in a loop. Odd runs power off inside the guest; even runs
+  are killed, as an app's stop button does.
+  - `hvf`: all ten pass, with no failed check. After each machine is freed
+    the footprint is 247, 249, then 252 to 254 MiB to the end: no growth.
+  - `jit`: the first try lost the host's GPU in run 3 (below). A second
+    try, with the fix, passed all ten.
+- **It found a bug in crate, not in Venus.** A freed machine's VNC server
+  kept listening and kept hold of parts of the machine. So the second
+  machine in a process could not listen on the same address, and
+  `crate_machine_create` failed. Fixed in 64c9479, on main's code too.
+- **A lost GPU crashed the app (fixed in 342a323).** On `jit`, a Metal
+  command buffer timed out and MoltenVK lost ANGLE's device, so every GL
+  context was lost. The next reset left virglrenderer's host context NULL,
+  and the following machine's first reset crashed in
+  `vrend_destroy_context`.
+  - The engine now notices the loss and says so once. It then stops
+    asking for OpenGL: no reset, no new GL context or resource. The
+    device's fences retire at once. Venus contexts go on, and later
+    machines in the process get 2D.
+  - virglrenderer can't be started again in a process, so OpenGL stays off
+    until the app restarts. An ignored crate-host test checks all of this
+    with ANGLE's `GL_CHROMIUM_lose_context`.
+  - **The trigger is open (part 2).** Busy GPU work doesn't time out: a
+    guest GL compute shader ran 21 s, and another about 100 s, with no
+    error. So the command buffer that timed out was probably waiting for
+    something submitted late or never. It happened once in 17 `jit` runs
+    and in none of 10 on `hvf`.
+- **The `jit` keeps freed memory.** After a machine is freed, `jit`
+  leaves 236 to 378 MB of large allocations in the footprint. They're
+  freed, but the allocator keeps them dirty, and it stops growing at about
+  630 MiB. It happens with plain virgl and no Vulkan too: it's the
+  translator's per-machine memory, not Venus. It's crate main's to fix, by
+  giving such memory back when a machine is freed.
+- **Five GPU resets under load:** the guest unbinds virtio-gpu with
+  `vkcube` and the compute loop running, then binds it again. Passes on
+  both backends: the compute check passes on the new device and the
+  greeter comes back. On `jit` the GPU's memory stays at 150 MB plus 18 to
+  20 MB throughout.
+- **The power-off kills the compute check in the guest.** Linux unplugs the
+  GPU device as it powers off, so a program still using it takes a fault.
+  That's the guest's doing, and the engine sees nothing wrong.
 
 - **The engine's part:** the commands, the window, and the translator's
   posted TLB flushes are in `be3b471`.
