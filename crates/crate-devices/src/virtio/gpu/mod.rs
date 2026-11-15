@@ -2,11 +2,22 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! virtio-gpu (VIRTIO 1.2, section 5.7): one scanout, 2D resources the device
+//! virtio-gpu (VIRTIO 1.3, section 5.7): one scanout, 2D resources the device
 //! keeps itself, a cursor, an EDID with the display's modes, and, with a host
 //! renderer (`crate_core::gpu::Renderer`, virglrenderer in practice), the 3D
 //! commands: capability sets, contexts, 3D resources, transfers, command
-//! submission and fences. No blob resources yet.
+//! submission and fences.
+//!
+//! With a renderer that runs Venus and a host-visible window to show its
+//! memory in, the device also offers blob resources and context init: blobs
+//! sized in bytes, mapped into the window (`HostWindow`) for the guest's CPUs
+//! and shown on the scanout, contexts of a named capability set, and a fence
+//! timeline per context ring. Without them nothing changes.
+//!
+//! A blob's host memory outlives its unmapping until no CPU can still reach
+//! it (`Unmapped::settled`). Meanwhile the device answers nothing new on the
+//! control queue, so no command can touch what is being let go; the GPU
+//! thread never waits for the CPUs, which may be waiting for it.
 //!
 //! Every command runs on the device's own thread, the GPU thread, which owns
 //! the renderer (a GL context is current on one thread). A vCPU's notify only
@@ -33,8 +44,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate_core::display::{DisplayControl, DisplaySink, Frame, Mode, Rect};
-use crate_core::gpu::{Box3d, Capset, HostSlice, Renderer, RendererFactory, Resource3d, Transfer};
+use crate_core::gpu::{
+    BLOB_FLAG_CROSS_DEVICE, BLOB_FLAG_MAPPABLE, BLOB_FLAG_SHAREABLE, BLOB_MEM_GUEST,
+    BLOB_MEM_HOST3D, BLOB_MEM_HOST3D_GUEST, Blob, Box3d, CAPSET_VENUS, Capset, HostSlice, Renderer,
+    RendererFactory, Resource3d, Timeline, Transfer,
+};
 use crate_core::memory::GuestMemory;
+use crate_core::window::{self, HostWindow, Unmapped};
 use crate_core::{debug, info, warn};
 
 use super::queue::Chain;
@@ -47,6 +63,11 @@ pub const ID_GPU: u32 = 16;
 
 const F_VIRGL: u64 = 1 << 0;
 const F_EDID: u64 = 1 << 1;
+const F_RESOURCE_BLOB: u64 = 1 << 3;
+const F_CONTEXT_INIT: u64 = 1 << 4;
+
+/// The host-visible memory region's shared memory id.
+const SHM_HOST_VISIBLE: u8 = 1;
 
 const EVENT_DISPLAY: u32 = 1 << 0;
 
@@ -65,6 +86,8 @@ const CMD_RESOURCE_DETACH_BACKING: u32 = 0x0107;
 const CMD_GET_CAPSET_INFO: u32 = 0x0108;
 const CMD_GET_CAPSET: u32 = 0x0109;
 const CMD_GET_EDID: u32 = 0x010a;
+const CMD_RESOURCE_CREATE_BLOB: u32 = 0x010c;
+const CMD_SET_SCANOUT_BLOB: u32 = 0x010d;
 const CMD_CTX_CREATE: u32 = 0x0200;
 const CMD_CTX_DESTROY: u32 = 0x0201;
 const CMD_CTX_ATTACH_RESOURCE: u32 = 0x0202;
@@ -73,6 +96,8 @@ const CMD_RESOURCE_CREATE_3D: u32 = 0x0204;
 const CMD_TRANSFER_TO_HOST_3D: u32 = 0x0205;
 const CMD_TRANSFER_FROM_HOST_3D: u32 = 0x0206;
 const CMD_SUBMIT_3D: u32 = 0x0207;
+const CMD_RESOURCE_MAP_BLOB: u32 = 0x0208;
+const CMD_RESOURCE_UNMAP_BLOB: u32 = 0x0209;
 const CMD_UPDATE_CURSOR: u32 = 0x0300;
 const CMD_MOVE_CURSOR: u32 = 0x0301;
 
@@ -81,6 +106,7 @@ const RESP_OK_DISPLAY_INFO: u32 = 0x1101;
 const RESP_OK_CAPSET_INFO: u32 = 0x1102;
 const RESP_OK_CAPSET: u32 = 0x1103;
 const RESP_OK_EDID: u32 = 0x1104;
+const RESP_OK_MAP_INFO: u32 = 0x1106;
 const RESP_ERR_UNSPEC: u32 = 0x1200;
 const RESP_ERR_OUT_OF_MEMORY: u32 = 0x1201;
 const RESP_ERR_INVALID_SCANOUT_ID: u32 = 0x1202;
@@ -90,6 +116,8 @@ const RESP_ERR_INVALID_PARAMETER: u32 = 0x1205;
 
 const FLAG_FENCE: u32 = 1 << 0;
 const FLAG_INFO_RING_IDX: u32 = 1 << 1;
+/// Ring indices run from 0 to 63.
+const RINGS: u8 = 64;
 
 const HEADER: usize = 24;
 /// The largest request read: a command buffer of 16 MiB.
@@ -99,6 +127,9 @@ const MAX_REQUEST: usize = 16 << 20;
 const MAX_2D_BYTES: usize = 1 << 30;
 const MAX_DIMENSION: u32 = 16384;
 const MAX_BACKING_ENTRIES: u32 = 1 << 20;
+/// The largest blob the guest may ask for.
+const MAX_BLOB: u64 = 16 << 30;
+const BLOB_FLAGS: u32 = BLOB_FLAG_MAPPABLE | BLOB_FLAG_SHAREABLE | BLOB_FLAG_CROSS_DEVICE;
 /// How long the GPU thread waits between looks at the renderer's fences while
 /// some are outstanding.
 const FENCE_POLL: Duration = Duration::from_micros(500);
@@ -113,6 +144,9 @@ pub struct GpuConfig {
     /// The 3D renderer, made on the GPU thread. Without one, or when it fails,
     /// the device is 2D only.
     pub renderer: Option<RendererFactory>,
+    /// Where blobs are shown to the guest: its host-visible memory region.
+    /// Offered, with blobs and context init, when the renderer runs Venus.
+    pub window: Option<Arc<HostWindow>>,
 }
 
 /// What the device and its thread share.
@@ -232,6 +266,8 @@ impl DisplayControl for GpuControl {
 pub struct Gpu {
     features: u64,
     capsets: u32,
+    /// The host-visible region, when it is offered.
+    window: Option<Arc<HostWindow>>,
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
 }
@@ -265,6 +301,7 @@ impl Gpu {
         let sink = config.sink;
         let factory = config.renderer;
         let thread_shared = shared.clone();
+        let thread_window = config.window.clone();
         let thread = std::thread::Builder::new()
             .name("crate-gpu".into())
             .spawn(move || {
@@ -279,7 +316,9 @@ impl Gpu {
                     }
                 });
                 let capsets = renderer.as_ref().map(|r| r.capsets()).unwrap_or_default();
-                let _ = ready.send(capsets.len());
+                let venus = capsets.iter().any(|c| c.id == CAPSET_VENUS);
+                let window = thread_window.filter(|_| venus);
+                let _ = ready.send((capsets.len(), window.is_some()));
                 let worker = Worker {
                     shared: thread_shared.clone(),
                     sink,
@@ -292,7 +331,11 @@ impl Gpu {
                     resources: HashMap::new(),
                     bytes_2d: 0,
                     scanouts: vec![Scanout::default(); SCANOUTS as usize],
-                    fenced: VecDeque::new(),
+                    fenced: HashMap::new(),
+                    window,
+                    features: 0,
+                    retiring: VecDeque::new(),
+                    control_waiting: false,
                     trace: std::env::var_os("CRATE_GPU_TRACE").is_some(),
                 };
                 worker.run();
@@ -301,14 +344,22 @@ impl Gpu {
                 thread_shared.reset_done.notify_all();
             })
             .map_err(|e| crate_core::Error::NoMemory(format!("the GPU thread: {e}")))?;
-        let capsets = started.recv().unwrap_or(0) as u32;
+        let (capsets, blobs) = started.recv().unwrap_or((0, false));
         let mut features = F_VERSION_1 | F_EDID;
         if capsets > 0 {
             features |= F_VIRGL;
         }
+        if blobs {
+            features |= F_RESOURCE_BLOB | F_CONTEXT_INIT;
+            info!(
+                "virtio-gpu: Venus, with blobs shown in a window of {} MiB",
+                config.window.as_ref().map_or(0, |w| w.len() >> 20)
+            );
+        }
         Ok(Gpu {
             features,
-            capsets,
+            capsets: capsets as u32,
+            window: config.window.filter(|_| blobs),
             shared,
             thread: Some(thread),
         })
@@ -321,6 +372,11 @@ impl Gpu {
     /// Whether the guest is offered 3D.
     pub fn has_3d(&self) -> bool {
         self.features & F_VIRGL != 0
+    }
+
+    /// Whether the guest is offered blobs and a host-visible window: Venus.
+    pub fn has_blobs(&self) -> bool {
+        self.features & F_RESOURCE_BLOB != 0
     }
 }
 
@@ -399,6 +455,11 @@ impl VirtioDevice for Gpu {
             w = self.shared.reset_done.wait(w).unwrap();
         }
     }
+
+    fn shared_memory(&self, id: u8) -> Option<(u64, u64)> {
+        let window = self.window.as_ref().filter(|_| id == SHM_HOST_VISIBLE)?;
+        Some((window.base(), window.len()))
+    }
 }
 
 /// A slice of guest memory a 2D resource copies from, at its offset in the
@@ -416,8 +477,26 @@ enum Kind {
         backing: Vec<Piece>,
         backing_len: usize,
     },
-    /// The renderer's.
-    Renderer,
+    /// The renderer's: a 3D resource, or a blob.
+    Renderer { blob: Option<BlobState> },
+}
+
+impl Kind {
+    fn is_renderer(&self) -> bool {
+        matches!(self, Kind::Renderer { .. })
+    }
+}
+
+/// What the device keeps of a blob besides what the renderer does.
+struct BlobState {
+    mem: u32,
+    flags: u32,
+    size: u64,
+    /// Its guest memory, for guest and default blobs: what a scanout reads.
+    backing: Vec<Piece>,
+    backing_len: usize,
+    /// Where in the window it is mapped, and how much.
+    mapped: Option<(u64, u64)>,
 }
 
 struct Resource {
@@ -438,12 +517,24 @@ struct Cursor {
     drawn: Rect,
 }
 
+/// How a blob shown by SET_SCANOUT_BLOB lays out its pixels.
+#[derive(Clone, Copy, Default)]
+struct BlobLayout {
+    width: u32,
+    height: u32,
+    format: u32,
+    stride: u32,
+    offset: u32,
+}
+
 #[derive(Clone, Default)]
 struct Scanout {
     /// 0 while off.
     resource: u32,
     /// The part of the resource shown.
     rect: Rect,
+    /// Set when the resource is a blob, shown with this layout.
+    blob: Option<BlobLayout>,
     /// What the screen shows, R, G, B, A, without the cursor.
     screen: Vec<u8>,
     /// Flushes were skipped while nobody watched.
@@ -530,6 +621,21 @@ struct Fenced {
     answer: Vec<u8>,
 }
 
+/// What is left to do once the CPUs have let go of a window's memory.
+enum Step {
+    /// The renderer may unmap the blob.
+    UnmapBlob(u32),
+    Destroy(u32),
+    /// Every guest context and resource goes, as a reset asks.
+    ResetRenderer,
+}
+
+/// An unmapping the CPUs have not caught up with, and what follows it.
+struct Retiring {
+    gone: Unmapped,
+    steps: Vec<Step>,
+}
+
 struct Worker {
     shared: Arc<Shared>,
     sink: Arc<dyn DisplaySink>,
@@ -542,7 +648,17 @@ struct Worker {
     resources: HashMap<u32, Resource>,
     bytes_2d: usize,
     scanouts: Vec<Scanout>,
-    fenced: VecDeque<Fenced>,
+    /// Answers waiting for their fences, by timeline, oldest first.
+    fenced: HashMap<Timeline, VecDeque<Fenced>>,
+    /// The host-visible region, when blobs are offered.
+    window: Option<Arc<HostWindow>>,
+    /// What the driver accepted.
+    features: u64,
+    /// Unmappings in progress, oldest first. While there are any, the control
+    /// queue waits.
+    retiring: VecDeque<Retiring>,
+    /// The control queue has requests that wait for `retiring` to empty.
+    control_waiting: bool,
     /// CRATE_GPU_TRACE: log every control command.
     trace: bool,
 }
@@ -554,6 +670,8 @@ impl Worker {
                 let mut w = self.shared.work.lock().unwrap();
                 loop {
                     if w.exit {
+                        drop(w);
+                        self.shut_down();
                         return;
                     }
                     let plug_by = w.plug_by();
@@ -568,19 +686,20 @@ impl Worker {
                     {
                         break;
                     }
-                    if self.fenced.is_empty() && plug_by.is_none() {
+                    let polling = !self.fenced.is_empty() || !self.retiring.is_empty();
+                    if !polling && plug_by.is_none() {
                         w = self.shared.wake.wait(w).unwrap();
                         continue;
                     }
                     let mut wait = plug_by.map_or(FENCE_POLL, |by| {
                         by.saturating_duration_since(Instant::now())
                     });
-                    if !self.fenced.is_empty() {
+                    if polling {
                         wait = wait.min(FENCE_POLL);
                     }
                     let (guard, waited) = self.shared.wake.wait_timeout(w, wait).unwrap();
                     w = guard;
-                    if waited.timed_out() && !self.fenced.is_empty() {
+                    if waited.timed_out() && polling {
                         break;
                     }
                 }
@@ -602,7 +721,13 @@ impl Worker {
             if let Some(activation) = activation {
                 self.activate(activation);
             }
+            self.retire();
             if notified & 1 != 0 {
+                self.control_waiting = true;
+            }
+            // The control queue waits while an unmapping is in progress.
+            if self.control_waiting && self.retiring.is_empty() {
+                self.control_waiting = false;
                 self.run_control();
             }
             if notified & 2 != 0 {
@@ -623,27 +748,89 @@ impl Worker {
         self.cursor = queues.next();
         self.memory = Some(activation.memory);
         self.interrupt = Some(activation.interrupt);
+        self.features = activation.features;
     }
 
+    fn negotiated(&self, feature: u64) -> bool {
+        self.features & feature != 0
+    }
+
+    /// Lets go of the queues at once, and of the renderer's resources once
+    /// no CPU can reach a blob the window showed (a reset must not wait for
+    /// the CPUs: one of them is waiting for it).
     fn reset(&mut self) {
         self.control = None;
         self.cursor = None;
         self.interrupt = None;
+        self.features = 0;
+        self.control_waiting = false;
         self.fenced.clear();
-        if let Some(renderer) = &mut self.renderer {
-            for (&id, resource) in &self.resources {
-                if matches!(resource.kind, Kind::Renderer) {
-                    renderer.destroy_resource(id);
+        let gone = self
+            .window
+            .as_ref()
+            .map_or_else(Unmapped::done, |w| w.clear());
+        let mut steps = Vec::new();
+        for (id, resource) in self.resources.drain() {
+            if let Kind::Renderer { blob } = resource.kind {
+                if blob.is_some_and(|b| b.mapped.is_some()) {
+                    steps.push(Step::UnmapBlob(id));
                 }
+                steps.push(Step::Destroy(id));
             }
-            renderer.reset();
         }
-        self.resources.clear();
+        steps.push(Step::ResetRenderer);
+        self.retiring.push_back(Retiring { gone, steps });
         self.bytes_2d = 0;
         for scanout in &mut self.scanouts {
             scanout.resource = 0;
+            scanout.blob = None;
             scanout.cursor = Cursor::default();
         }
+        self.retire();
+    }
+
+    /// Finishes the unmappings the CPUs have caught up with, in order.
+    fn retire(&mut self) {
+        while self.retiring.front().is_some_and(|r| r.gone.settled()) {
+            let Retiring { steps, .. } = self.retiring.pop_front().unwrap();
+            let Some(renderer) = &mut self.renderer else {
+                continue;
+            };
+            for step in steps {
+                match step {
+                    Step::UnmapBlob(id) => renderer.unmap_blob(id),
+                    Step::Destroy(id) => renderer.destroy_resource(id),
+                    Step::ResetRenderer => renderer.reset(),
+                }
+            }
+        }
+    }
+
+    /// The device is going: the CPUs have stopped, so nothing need wait.
+    fn shut_down(&mut self) {
+        if let Some(window) = &self.window {
+            window.clear();
+        }
+        if let Some(renderer) = &mut self.renderer {
+            for r in self.retiring.drain(..) {
+                for step in r.steps {
+                    match step {
+                        Step::UnmapBlob(id) => renderer.unmap_blob(id),
+                        Step::Destroy(id) => renderer.destroy_resource(id),
+                        Step::ResetRenderer => renderer.reset(),
+                    }
+                }
+            }
+            for (&id, resource) in &self.resources {
+                if let Kind::Renderer { blob } = &resource.kind {
+                    if blob.as_ref().is_some_and(|b| b.mapped.is_some()) {
+                        renderer.unmap_blob(id);
+                    }
+                    renderer.destroy_resource(id);
+                }
+            }
+        }
+        self.resources.clear();
     }
 
     fn signal(&self) {
@@ -655,6 +842,11 @@ impl Worker {
     fn run_control(&mut self) {
         let mut used = false;
         loop {
+            // An unmapping in progress holds the queue back.
+            if !self.retiring.is_empty() {
+                self.control_waiting = true;
+                break;
+            }
             let Some(queue) = &mut self.control else {
                 return;
             };
@@ -681,17 +873,18 @@ impl Worker {
             };
             let answer = self.command(&request);
             if request.fenced() {
+                let timeline = self.timeline(&request);
                 let fenced = match &mut self.renderer {
                     Some(renderer) => renderer
-                        .create_fence(request.fence, request.context)
+                        .create_fence(request.fence, request.context, timeline)
                         .map_err(|e| warn!("virtio-gpu: fence {}: {e}", request.fence))
                         .is_ok(),
                     None => false,
                 };
                 // With a renderer every fence goes through it, so they answer
-                // in the order they were made.
+                // in the order they were made on their timeline.
                 if fenced {
-                    self.fenced.push_back(Fenced {
+                    self.fenced.entry(timeline).or_default().push_back(Fenced {
                         fence: request.fence,
                         chain,
                         answer,
@@ -721,6 +914,19 @@ impl Worker {
         }
     }
 
+    /// A fenced request's timeline: its context's ring, once the driver has
+    /// asked for context init and named one.
+    fn timeline(&self, r: &Request) -> Timeline {
+        if r.flags & FLAG_INFO_RING_IDX != 0 && self.negotiated(F_CONTEXT_INIT) && r.ring < RINGS {
+            Timeline::Ring {
+                context: r.context,
+                ring: r.ring,
+            }
+        } else {
+            Timeline::Device
+        }
+    }
+
     fn retire_fences(&mut self) {
         if self.fenced.is_empty() {
             return;
@@ -729,19 +935,30 @@ impl Worker {
             return;
         };
         let retired = renderer.poll();
-        let Some(&last) = retired.last() else {
-            return;
-        };
-        if !self.fenced.iter().any(|f| f.fence == last) {
-            return;
+        let mut answers = Vec::new();
+        for (timeline, fence) in retired {
+            let Some(queue) = self.fenced.get_mut(&timeline) else {
+                continue;
+            };
+            if !queue.iter().any(|f| f.fence == fence) {
+                continue;
+            }
+            // Retiring a fence retires every one made before it on its
+            // timeline.
+            while let Some(f) = queue.pop_front() {
+                let last = f.fence == fence;
+                answers.push(f);
+                if last {
+                    break;
+                }
+            }
+            if queue.is_empty() {
+                self.fenced.remove(&timeline);
+            }
         }
         let mut used = false;
-        // Retiring a fence retires every one made before it.
-        while let Some(f) = self.fenced.pop_front() {
+        for f in answers {
             used |= self.complete(&f.chain, &f.answer);
-            if f.fence == last {
-                break;
-            }
         }
         if used {
             self.notify_driver();
@@ -805,7 +1022,7 @@ impl Worker {
         let r = self.resources.get(&resource)?;
         let (w, h, mut pixels, format) = match &r.kind {
             Kind::Simple { pixels, .. } => (r.width, r.height, pixels.clone(), r.format),
-            Kind::Renderer => {
+            Kind::Renderer { .. } => {
                 let (w, h, pixels) = self.renderer.as_mut()?.cursor_image(resource)?;
                 (w, h, pixels, format::B8G8R8A8)
             }
@@ -877,6 +1094,22 @@ impl Worker {
             CMD_TRANSFER_TO_HOST_2D => self.transfer_2d(r),
             CMD_RESOURCE_ATTACH_BACKING => self.attach_backing(r),
             CMD_RESOURCE_DETACH_BACKING => self.detach_backing(r.u32(0)),
+            CMD_RESOURCE_CREATE_BLOB if self.negotiated(F_RESOURCE_BLOB) => self.create_blob(r),
+            CMD_SET_SCANOUT_BLOB if self.negotiated(F_RESOURCE_BLOB) => self.set_scanout_blob(r),
+            CMD_RESOURCE_MAP_BLOB if self.negotiated(F_RESOURCE_BLOB) => {
+                return match self.map_blob(r) {
+                    Ok(caching) => {
+                        r.answer(RESP_OK_MAP_INFO, &[caching.to_le_bytes(), [0; 4]].concat())
+                    }
+                    Err(kind) => {
+                        debug!("virtio-gpu: mapping a blob failed: {kind:#x}");
+                        err(kind)
+                    }
+                };
+            }
+            CMD_RESOURCE_UNMAP_BLOB if self.negotiated(F_RESOURCE_BLOB) => {
+                self.unmap_blob(r.u32(0))
+            }
             CMD_CTX_CREATE..=CMD_SUBMIT_3D => self.command_3d(r),
             _ => {
                 debug!("virtio-gpu: command {:#x} not offered", r.kind);
@@ -951,15 +1184,29 @@ impl Worker {
             .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
         match resource.kind {
             Kind::Simple { pixels, .. } => self.bytes_2d -= pixels.len(),
-            Kind::Renderer => {
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.destroy_resource(id);
+            Kind::Renderer { blob } => {
+                // A blob still mapped goes once the CPUs have let go of it.
+                let mapped = blob.and_then(|b| b.mapped);
+                match (mapped, &self.window) {
+                    (Some((offset, _)), Some(window)) => {
+                        let gone = window.unmap(offset).unwrap_or_else(|_| Unmapped::done());
+                        self.retiring.push_back(Retiring {
+                            gone,
+                            steps: vec![Step::UnmapBlob(id), Step::Destroy(id)],
+                        });
+                    }
+                    _ => {
+                        if let Some(renderer) = &mut self.renderer {
+                            renderer.destroy_resource(id);
+                        }
+                    }
                 }
             }
         }
         for scanout in &mut self.scanouts {
             if scanout.resource == id {
                 scanout.resource = 0;
+                scanout.blob = None;
             }
         }
         Ok(())
@@ -982,6 +1229,7 @@ impl Worker {
             // Off: the screen goes black.
             let scanout = &mut self.scanouts[index];
             scanout.resource = 0;
+            scanout.blob = None;
             scanout.screen.fill(0);
             let all = Rect::new(0, 0, scanout.width(), scanout.height());
             self.show(index, all);
@@ -1006,6 +1254,7 @@ impl Worker {
         }
         scanout.resource = id;
         scanout.rect = rect;
+        scanout.blob = None;
         Ok(())
     }
 
@@ -1070,6 +1319,37 @@ impl Worker {
         );
         let start = dy * stride + dx * 4;
         let row = area.width as usize * 4;
+        if let (Some(layout), Kind::Renderer { blob: Some(blob) }) = (scanout.blob, &resource.kind)
+        {
+            // A blob shown with its own layout: from guest memory, or from
+            // where the window shows its host memory.
+            let window = self.window.as_ref();
+            for line in 0..area.height as usize {
+                let from = layout.offset as usize
+                    + (area.y as usize + line) * layout.stride as usize
+                    + area.x as usize * 4;
+                let to = start + line * stride;
+                let out = &mut scanout.screen[to..to + row];
+                if !blob.backing.is_empty() {
+                    copy_from_backing(&blob.backing, from, out);
+                } else if let (Some((at, _)), Some(window)) = (blob.mapped, window) {
+                    match window.host(window.base() + at + from as u64, row as u64) {
+                        // SAFETY: the window's mapping, which stays valid
+                        // while this thread has not retired its unmapping;
+                        // the guest may write it meanwhile, which only
+                        // changes the bytes copied.
+                        Some(p) => unsafe {
+                            std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), row)
+                        },
+                        None => out.fill(0),
+                    }
+                } else {
+                    out.fill(0);
+                }
+                format::to_rgba(layout.format, out);
+            }
+            return;
+        }
         match &resource.kind {
             Kind::Simple { pixels, .. } => {
                 let source_stride = resource.width as usize * 4;
@@ -1081,7 +1361,7 @@ impl Worker {
                     format::to_rgba(resource.format, out);
                 }
             }
-            Kind::Renderer => {
+            Kind::Renderer { .. } => {
                 let Some(renderer) = &mut self.renderer else {
                     return;
                 };
@@ -1210,15 +1490,20 @@ impl Worker {
 
     /// The backing's pieces as host memory, checked to be guest RAM.
     fn backing_pieces(&self, r: &Request) -> Result<(Vec<Piece>, usize), u32> {
-        let count = r.u32(4);
-        if count == 0 || count > MAX_BACKING_ENTRIES || r.body.len() < 8 + 16 * count as usize {
+        self.pieces(r, r.u32(4), 8)
+    }
+
+    /// `count` memory entries from `from` in the request, as host memory
+    /// checked to be guest RAM.
+    fn pieces(&self, r: &Request, count: u32, from: usize) -> Result<(Vec<Piece>, usize), u32> {
+        if count == 0 || count > MAX_BACKING_ENTRIES || r.body.len() < from + 16 * count as usize {
             return Err(RESP_ERR_INVALID_PARAMETER);
         }
         let memory = self.memory.as_ref().ok_or(RESP_ERR_UNSPEC)?;
         let mut pieces = Vec::with_capacity(count as usize);
         let mut total = 0usize;
         for i in 0..count as usize {
-            let at = 8 + 16 * i;
+            let at = from + 16 * i;
             let (addr, len) = (r.u64(at), r.u32(at + 8) as usize);
             let ptr = memory
                 .host_range(addr, len as u64)
@@ -1249,13 +1534,18 @@ impl Worker {
                 *backing_len = total;
                 Ok(())
             }
-            Kind::Renderer => {
+            Kind::Renderer { blob } => {
                 let renderer = self.renderer.as_mut().ok_or(RESP_ERR_UNSPEC)?;
-                let slices = pieces.into_iter().map(|p| p.slice).collect();
+                let slices = pieces.iter().map(|p| p.slice).collect();
                 // SAFETY: guest RAM stays mapped for the machine's life, which
                 // the renderer, owned by this device, does not outlive.
                 unsafe { renderer.attach_backing(id, slices) }
-                    .map_err(|_| RESP_ERR_INVALID_PARAMETER)
+                    .map_err(|_| RESP_ERR_INVALID_PARAMETER)?;
+                if let Some(blob) = blob {
+                    blob.backing = pieces;
+                    blob.backing_len = total;
+                }
+                Ok(())
             }
         }
     }
@@ -1274,12 +1564,183 @@ impl Worker {
                 backing.clear();
                 *backing_len = 0;
             }
-            Kind::Renderer => {
+            Kind::Renderer { blob } => {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.detach_backing(id);
                 }
+                if let Some(blob) = blob {
+                    blob.backing.clear();
+                    blob.backing_len = 0;
+                }
             }
         }
+        Ok(())
+    }
+
+    fn blob(&mut self, id: u32) -> Result<&mut BlobState, u32> {
+        match self.resources.get_mut(&id).map(|r| &mut r.kind) {
+            Some(Kind::Renderer { blob: Some(blob) }) => Ok(blob),
+            _ => Err(RESP_ERR_INVALID_RESOURCE_ID),
+        }
+    }
+
+    fn create_blob(&mut self, r: &Request) -> Result<(), u32> {
+        let (id, mem, flags, entries) = (r.u32(0), r.u32(4), r.u32(8), r.u32(12));
+        let (blob_id, size) = (r.u64(16), r.u64(24));
+        if id == 0 || self.resources.contains_key(&id) {
+            return Err(RESP_ERR_INVALID_RESOURCE_ID);
+        }
+        let guest_memory = match mem {
+            BLOB_MEM_GUEST | BLOB_MEM_HOST3D_GUEST => true,
+            BLOB_MEM_HOST3D => false,
+            _ => return Err(RESP_ERR_INVALID_PARAMETER),
+        };
+        if size == 0 || size > MAX_BLOB || flags & !BLOB_FLAGS != 0 {
+            return Err(RESP_ERR_INVALID_PARAMETER);
+        }
+        // Guest memory may come now or later, with ATTACH_BACKING; a host
+        // blob has none.
+        let (pieces, total) = match (entries, guest_memory) {
+            (0, _) => (Vec::new(), 0),
+            (_, false) => return Err(RESP_ERR_INVALID_PARAMETER),
+            (n, true) => self.pieces(r, n, 32)?,
+        };
+        let renderer = self.renderer.as_mut().ok_or(RESP_ERR_UNSPEC)?;
+        let blob = Blob {
+            id,
+            context: r.context,
+            mem,
+            flags,
+            blob_id,
+            size,
+        };
+        let slices = pieces.iter().map(|p| p.slice).collect();
+        // SAFETY: guest RAM stays mapped for the machine's life, which the
+        // renderer, owned by this device, does not outlive.
+        unsafe { renderer.create_blob(&blob, slices) }
+            .map_err(|e| debug!("virtio-gpu: creating blob {id}: {e}"))
+            .map_err(|_| RESP_ERR_INVALID_PARAMETER)?;
+        self.resources.insert(
+            id,
+            Resource {
+                width: 0,
+                height: 0,
+                format: 0,
+                kind: Kind::Renderer {
+                    blob: Some(BlobState {
+                        mem,
+                        flags,
+                        size,
+                        backing: pieces,
+                        backing_len: total,
+                        mapped: None,
+                    }),
+                },
+            },
+        );
+        Ok(())
+    }
+
+    /// Shows a blob's host memory at an offset into the window, and returns
+    /// how the guest should cache it.
+    fn map_blob(&mut self, r: &Request) -> Result<u32, u32> {
+        let (id, offset) = (r.u32(0), r.u64(8));
+        let window = self.window.clone().ok_or(RESP_ERR_UNSPEC)?;
+        let blob = self.blob(id)?;
+        if blob.flags & BLOB_FLAG_MAPPABLE == 0
+            || blob.mem == BLOB_MEM_GUEST
+            || blob.mapped.is_some()
+        {
+            return Err(RESP_ERR_INVALID_PARAMETER);
+        }
+        if offset % window::PAGE != 0 || offset >= window.len() {
+            return Err(RESP_ERR_INVALID_PARAMETER);
+        }
+        let renderer = self.renderer.as_mut().ok_or(RESP_ERR_UNSPEC)?;
+        let map = renderer
+            .map_blob(id)
+            .map_err(|e| debug!("virtio-gpu: mapping blob {id}: {e}"))
+            .map_err(|_| RESP_ERR_INVALID_PARAMETER)?;
+        // SAFETY: the renderer keeps the span until unmap_blob, which this
+        // device only calls once the unmapping has settled.
+        if let Err(e) = unsafe { window.map(offset, map.ptr, map.len) } {
+            debug!("virtio-gpu: showing blob {id}: {e}");
+            // Never shown, so nobody can reach it.
+            renderer.unmap_blob(id);
+            return Err(RESP_ERR_INVALID_PARAMETER);
+        }
+        self.blob(id)?.mapped = Some((offset, map.len));
+        Ok(map.caching)
+    }
+
+    fn unmap_blob(&mut self, id: u32) -> Result<(), u32> {
+        let window = self.window.clone().ok_or(RESP_ERR_UNSPEC)?;
+        let blob = self.blob(id)?;
+        let (offset, _) = blob.mapped.take().ok_or(RESP_ERR_INVALID_PARAMETER)?;
+        let gone = window.unmap(offset).map_err(|_| RESP_ERR_UNSPEC)?;
+        self.retiring.push_back(Retiring {
+            gone,
+            steps: vec![Step::UnmapBlob(id)],
+        });
+        Ok(())
+    }
+
+    fn set_scanout_blob(&mut self, r: &Request) -> Result<(), u32> {
+        let rect = r.rect(0);
+        let (index, id) = (r.u32(16) as usize, r.u32(20));
+        let layout = BlobLayout {
+            width: r.u32(24),
+            height: r.u32(28),
+            format: r.u32(32),
+            stride: r.u32(40),
+            offset: r.u32(56),
+        };
+        if index >= self.scanouts.len() {
+            return Err(RESP_ERR_INVALID_SCANOUT_ID);
+        }
+        if id == 0 {
+            // The same as SET_SCANOUT with no resource: off.
+            let mut off = r.body.to_vec();
+            off.resize(24, 0);
+            off[16..20].copy_from_slice(&(index as u32).to_le_bytes());
+            off[20..24].copy_from_slice(&0u32.to_le_bytes());
+            return self.set_scanout(&Request { body: &off, ..*r });
+        }
+        let blob = self.blob(id)?;
+        let size = blob.size;
+        let (w, h) = (layout.width, layout.height);
+        let row = w as u64 * 4;
+        if !format::supported(layout.format)
+            || w == 0
+            || h == 0
+            || w > MAX_DIMENSION
+            || h > MAX_DIMENSION
+            || (layout.stride as u64) < row
+            || rect.is_empty()
+            || rect.clip(w, h) != rect
+            || layout.offset as u64 + (h as u64 - 1) * layout.stride as u64 + row > size
+        {
+            return Err(RESP_ERR_INVALID_PARAMETER);
+        }
+        let resource = self
+            .resources
+            .get_mut(&id)
+            .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
+        resource.width = w;
+        resource.height = h;
+        resource.format = layout.format;
+        let scanout = &mut self.scanouts[index];
+        if (scanout.width(), scanout.height()) != (rect.width, rect.height) {
+            scanout.screen = vec![0; rect.width as usize * rect.height as usize * 4];
+            scanout.stale = true;
+            info!(
+                "virtio-gpu: scanout {index} is {}x{} (a blob)",
+                rect.width, rect.height
+            );
+        }
+        scanout.resource = id;
+        scanout.rect = rect;
+        scanout.blob = Some(layout);
         Ok(())
     }
 
@@ -1294,6 +1755,16 @@ impl Worker {
             CMD_CTX_CREATE => {
                 let len = (r.u32(0) as usize).min(64);
                 let name = r.body.get(8..8 + len).unwrap_or(&[]);
+                let capset = r.u32(4) & 0xff;
+                if capset != 0 && self.features & F_CONTEXT_INIT != 0 {
+                    if !self.capsets.iter().any(|c| c.id == capset) {
+                        return Err(RESP_ERR_INVALID_PARAMETER);
+                    }
+                    return renderer
+                        .create_context_of(r.context, capset, name)
+                        .map_err(|e| failed("creating a context", e))
+                        .map_err(|_| RESP_ERR_INVALID_CONTEXT_ID);
+                }
                 renderer
                     .create_context(r.context, name)
                     .map_err(|e| failed("creating a context", e))
@@ -1306,10 +1777,10 @@ impl Worker {
             CMD_CTX_ATTACH_RESOURCE | CMD_CTX_DETACH_RESOURCE => {
                 let id = r.u32(0);
                 // 2D resources are the device's own; the renderer never sees them.
-                if let Some(Resource {
-                    kind: Kind::Renderer,
-                    ..
-                }) = self.resources.get(&id)
+                if self
+                    .resources
+                    .get(&id)
+                    .is_some_and(|r| r.kind.is_renderer())
                 {
                     if r.kind == CMD_CTX_ATTACH_RESOURCE {
                         renderer.attach_resource(r.context, id);
@@ -1346,7 +1817,7 @@ impl Worker {
                         width: args.width,
                         height: args.height,
                         format: args.format,
-                        kind: Kind::Renderer,
+                        kind: Kind::Renderer { blob: None },
                     },
                 );
                 Ok(())
@@ -1368,13 +1839,11 @@ impl Worker {
                     layer_stride: r.u32(44),
                     context: r.context,
                 };
-                if !matches!(
-                    self.resources.get(&transfer.resource),
-                    Some(Resource {
-                        kind: Kind::Renderer,
-                        ..
-                    })
-                ) {
+                if !self
+                    .resources
+                    .get(&transfer.resource)
+                    .is_some_and(|r| r.kind.is_renderer())
+                {
                     return Err(RESP_ERR_INVALID_RESOURCE_ID);
                 }
                 let result = if r.kind == CMD_TRANSFER_TO_HOST_3D {

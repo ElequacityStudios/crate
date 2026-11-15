@@ -10,12 +10,17 @@
 //! therefore copy in and out through raw pointers rather than holding Rust
 //! references into guest memory, and order their accesses with the atomic
 //! loads and stores below where a protocol (a virtqueue's indices) needs it.
+//!
+//! Besides RAM, guest physical space may hold windows (`window::HostWindow`):
+//! host memory a device maps for the guest's CPUs alone. `host_range`, which
+//! devices use, never resolves into one; `cpu_range`, for the CPUs, does.
 
 use std::alloc::{self, Layout};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 
+use crate::window::HostWindow;
 use crate::{Error, Result};
 
 /// Host memory that backs a region of guest RAM.
@@ -136,10 +141,19 @@ pub type MemoryResult<T> = std::result::Result<T, MemoryError>;
 
 pub struct GuestMemory {
     regions: Vec<MemoryRegion>,
+    windows: Vec<Arc<HostWindow>>,
 }
 
 impl GuestMemory {
     pub fn new(regions: Vec<(u64, Arc<dyn RamBlock>)>) -> Result<Self> {
+        Self::with_windows(regions, Vec::new())
+    }
+
+    /// RAM, and windows outside it.
+    pub fn with_windows(
+        regions: Vec<(u64, Arc<dyn RamBlock>)>,
+        windows: Vec<Arc<HostWindow>>,
+    ) -> Result<Self> {
         let mut regions: Vec<MemoryRegion> = regions
             .into_iter()
             .map(|(guest_base, block)| MemoryRegion {
@@ -158,11 +172,44 @@ impl GuestMemory {
                 )));
             }
         }
-        Ok(GuestMemory { regions })
+        for (i, w) in windows.iter().enumerate() {
+            let end = w.base() + w.len();
+            let ram = regions
+                .iter()
+                .any(|r| r.guest_base < end && w.base() < r.guest_base + r.size());
+            let other = windows[..i]
+                .iter()
+                .any(|o| o.base() < end && w.base() < o.base() + o.len());
+            if ram || other {
+                return Err(Error::InvalidArgument(format!(
+                    "the window at {:#x} overlaps RAM or another window",
+                    w.base()
+                )));
+            }
+        }
+        Ok(GuestMemory { regions, windows })
     }
 
     pub fn regions(&self) -> &[MemoryRegion] {
         &self.regions
+    }
+
+    pub fn windows(&self) -> &[Arc<HostWindow>] {
+        &self.windows
+    }
+
+    /// The host address of `len` bytes at guest address `addr` as the guest's
+    /// CPUs see them: RAM, or a window's mapping. For the CPU backends alone;
+    /// a window's memory may go once the CPUs have let go of it.
+    pub fn cpu_range(&self, addr: u64, len: u64) -> MemoryResult<*mut u8> {
+        if let Ok(ptr) = self.host_range(addr, len) {
+            return Ok(ptr);
+        }
+        self.windows
+            .iter()
+            .find(|w| w.contains(addr))
+            .and_then(|w| w.host(addr, len))
+            .ok_or(MemoryError { addr, len })
     }
 
     /// The host address of `len` bytes at guest address `addr`, if they all lie
@@ -285,6 +332,23 @@ mod tests {
         assert!(mem.read_u64(0x13ffc).is_err());
         assert!(mem.load_u16_acquire(0x10001).is_err(), "unaligned");
         assert!(mem.host_range(u64::MAX - 1, 4).is_err(), "wraps");
+    }
+
+    #[test]
+    fn windows_reach_the_cpus_alone() {
+        let a: Arc<dyn RamBlock> = Arc::new(HeapRam::new(0x4000).unwrap());
+        let w = HostWindow::new(0x10000, 0x4000).unwrap();
+        let mem = GuestMemory::with_windows(vec![(0x4000, a)], vec![w.clone()]).unwrap();
+        let mut host = vec![0u8; 0x1000];
+        // SAFETY: the vector outlives the memory.
+        unsafe { w.map(0x1000, host.as_mut_ptr(), 0x1000).unwrap() };
+        assert_eq!(mem.cpu_range(0x11008, 8).unwrap(), host[8..].as_mut_ptr());
+        assert!(mem.host_range(0x11008, 8).is_err(), "devices never see it");
+        assert!(mem.cpu_range(0x10000, 8).is_err(), "unmapped");
+        assert!(mem.cpu_range(0x4000, 8).is_ok(), "RAM too");
+        let overlap = HostWindow::new(0x6000, 0x4000).unwrap();
+        let b: Arc<dyn RamBlock> = Arc::new(HeapRam::new(0x4000).unwrap());
+        assert!(GuestMemory::with_windows(vec![(0x4000, b)], vec![overlap]).is_err());
     }
 
     #[test]

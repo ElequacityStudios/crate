@@ -58,6 +58,7 @@ pub struct DisplayMode {
 pub(crate) enum Gpu {
     TwoD,
     Virgl,
+    Venus,
 }
 
 pub(crate) enum VncAddress {
@@ -145,7 +146,12 @@ pub(crate) fn build(config: &Config) -> (Vec<Arc<AppDisplay>>, Vec<DisplayConfig
         displays.push(DisplayConfig {
             modes: d.modes.clone(),
             sink: sink.clone(),
-            renderer: (d.gpu == Gpu::Virgl).then(crate_host::virgl::factory),
+            renderer: match d.gpu {
+                Gpu::TwoD => None,
+                Gpu::Virgl => Some(crate_host::virgl::factory()),
+                Gpu::Venus => Some(crate_host::virgl::venus_factory()),
+            },
+            venus: d.gpu == Gpu::Venus,
         });
         sinks.push(sink);
     }
@@ -222,6 +228,7 @@ pub unsafe extern "C" fn crate_config_add_display(
             let gpu = match gpu {
                 0 => Gpu::TwoD,
                 1 => Gpu::Virgl,
+                2 => Gpu::Venus,
                 _ => return fail(Status::InvalidArgument, format!("no GPU kind {gpu}")),
             };
             let mut display = Display {
@@ -476,7 +483,7 @@ mod tests {
             let c = crate_config_new(c"virt".as_ptr());
             let mut index = 9;
             assert_eq!(
-                crate_config_add_display(c, 2, std::ptr::null(), &mut index),
+                crate_config_add_display(c, 3, std::ptr::null(), &mut index),
                 Status::InvalidArgument
             );
             assert_eq!(

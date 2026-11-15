@@ -31,6 +31,10 @@
 //! page no CPU ever translated code from (a shared bitmap says) needs no
 //! message at all, which is the common case of a JIT writing new code.
 //!
+//! The host flushes every TLB the same way when a device unmaps a window
+//! (`post_flush`), but without waiting: the device thread checks later
+//! (`passed`), since a CPU may itself be waiting on that thread.
+//!
 //! A TLB invalidation of one address space (by ASID) skips the CPUs running
 //! another: a CPU drops its lower-half translations whenever it changes
 //! TTBR0, so it only ever holds those of the address space it runs, which it
@@ -357,6 +361,38 @@ impl Smp {
         }
     }
 
+    /// Asks every CPU to drop all its translations, waiting for none of
+    /// them. Returns those that may still be using one, each with its
+    /// generation then, for `passed`.
+    pub fn post_flush(&self) -> Vec<(usize, u64)> {
+        for slot in &self.slots {
+            let mut q = slot.queue.lock().unwrap();
+            q.tlb_all = true;
+            q.tlb.clear();
+            drop(q);
+            slot.pending.store(true, Ordering::Release);
+        }
+        fence(Ordering::SeqCst);
+        let mut running = Vec::new();
+        for (cpu, slot) in self.slots.iter().enumerate() {
+            let g = slot.generation.load(Ordering::SeqCst);
+            if g & 1 == 1 {
+                running.push((cpu, g));
+                self.kick(cpu);
+            }
+        }
+        running
+    }
+
+    /// Every CPU `post_flush` named has left guest code since, so none can
+    /// use a translation from before it.
+    pub fn passed(&self, running: &[(usize, u64)]) -> bool {
+        self.run.is_stopped()
+            || running
+                .iter()
+                .all(|&(cpu, g)| self.slots[cpu].generation.load(Ordering::Acquire) != g)
+    }
+
     pub fn alarm(&self) -> &Alarm {
         &self.alarm
     }
@@ -452,4 +488,32 @@ pub fn ticks_until(deadline: u64) -> Duration {
 /// When the counter reaches `deadline`, as an `Instant`.
 pub fn instant_of(deadline: u64) -> Instant {
     Instant::now() + ticks_until(deadline)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_posted_flush_waits_for_the_cpus_in_guest_code_without_blocking() {
+        let smp = Smp::new(3, std::sync::Arc::new(RunControl::new()));
+        assert!(smp.enter(1));
+        let running = smp.post_flush();
+        assert_eq!(running.len(), 1, "only CPU 1 is in guest code");
+        assert_eq!(running[0].0, 1);
+        assert!(
+            !smp.passed(&running),
+            "CPU 1 may still use the old translation"
+        );
+        smp.leave(1);
+        assert!(smp.passed(&running));
+        // Every CPU applies the flush before it next runs guest code.
+        for cpu in 0..3 {
+            assert!(!smp.enter(cpu), "CPU {cpu} has work first");
+            assert_eq!(smp.take(cpu), [Remote::FlushAll]);
+            assert!(smp.enter(cpu));
+            smp.leave(cpu);
+        }
+        assert!(smp.passed(&smp.post_flush()), "nobody was in guest code");
+    }
 }

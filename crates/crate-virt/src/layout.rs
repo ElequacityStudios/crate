@@ -11,9 +11,12 @@
 //! 0x0901_0000  PL031 RTC                        SPI 2
 //! 0x0a00_0000  virtio-mmio, 0x200 apart, 32     SPI 16 onwards
 //! 0x4000_0000  RAM
+//! 0xe_0000_0000  the GPU's host-visible window, 8 GiB (with Venus)
 //! ```
 //!
 //! Everything below 1 GiB is devices, so RAM can grow without moving them.
+//! The window takes the top of the 36-bit space, where RAM does not reach
+//! unless it is over 55 GiB; it costs guest physical space only.
 
 pub const GICD_BASE: u64 = 0x0800_0000;
 pub const GICR_BASE: u64 = 0x0810_0000;
@@ -28,6 +31,8 @@ pub const VIRTIO_SLOTS: usize = 32;
 pub const MIN_MEMORY: u64 = 64 << 20;
 /// What a 36-bit guest physical address space leaves above RAM_BASE.
 pub const MAX_MEMORY: u64 = (64 << 30) - RAM_BASE;
+pub const GPU_WINDOW_BASE: u64 = 0xe_0000_0000;
+pub const GPU_WINDOW_SIZE: u64 = 8 << 30;
 
 pub const UART_SPI: u32 = 1;
 pub const RTC_SPI: u32 = 2;
@@ -52,3 +57,4 @@ pub fn mpidr(cpu: u64) -> u64 {
 
 const _: () = assert!(GICR_BASE + 0x2_0000 * MAX_CPUS as u64 <= UART_BASE);
 const _: () = assert!(VIRTIO_SPI_BASE as usize + VIRTIO_SLOTS <= SPIS);
+const _: () = assert!(GPU_WINDOW_BASE + GPU_WINDOW_SIZE <= 64 << 30);

@@ -25,6 +25,7 @@ use crate_core::memory::{GuestMemory, RamBlock};
 use crate_core::net::NetBackend;
 use crate_core::psci::Psci;
 use crate_core::run::{RunControl, StopReason};
+use crate_core::window::HostWindow;
 use crate_core::{Error, Result, debug};
 use crate_devices::gicv3::{self, GicV3};
 use crate_devices::virtio::console::{Console, ConsoleInput};
@@ -73,6 +74,9 @@ pub struct DisplayConfig {
     /// A 3D renderer for virgl; without one, or if it fails to start, the
     /// GPU is 2D only.
     pub renderer: Option<RendererFactory>,
+    /// Offer Vulkan through Venus when the renderer has it: the GPU gets the
+    /// host-visible window. One display at most.
+    pub venus: bool,
 }
 
 /// Which input devices the machine has.
@@ -144,6 +148,18 @@ impl VirtMachine {
                 MAX_MEMORY >> 30
             )));
         }
+        let venus = config.displays.iter().filter(|d| d.venus).count();
+        if venus > 1 {
+            return Err(Error::InvalidArgument(
+                "Venus is for one display at most".into(),
+            ));
+        }
+        if venus == 1 && RAM_BASE + config.memory > GPU_WINDOW_BASE {
+            return Err(Error::InvalidArgument(format!(
+                "with Venus, virt takes up to {} GiB of RAM",
+                (GPU_WINDOW_BASE - RAM_BASE) >> 30
+            )));
+        }
         let serials = config
             .consoles
             .iter()
@@ -197,7 +213,13 @@ impl VirtMachine {
         )?;
 
         let ram: Arc<dyn RamBlock> = Arc::new(AnonymousRam::new(config.memory as usize)?);
-        let memory = Arc::new(GuestMemory::new(vec![(RAM_BASE, ram.clone())])?);
+        let window = (venus == 1)
+            .then(|| HostWindow::new(GPU_WINDOW_BASE, GPU_WINDOW_SIZE))
+            .transpose()?;
+        let memory = Arc::new(GuestMemory::with_windows(
+            vec![(RAM_BASE, ram.clone())],
+            window.iter().cloned().collect(),
+        )?);
         let load = |addr: u64, data: &[u8]| {
             memory
                 .write(addr, data)
@@ -276,6 +298,7 @@ impl VirtMachine {
                 modes: display.modes,
                 sink: display.sink,
                 renderer: display.renderer,
+                window: window.clone().filter(|_| display.venus),
             })?;
             displays.push(gpu.control());
             devices.push(Box::new(gpu));

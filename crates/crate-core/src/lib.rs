@@ -19,5 +19,6 @@ pub mod memory;
 pub mod net;
 pub mod psci;
 pub mod run;
+pub mod window;
 
 pub use error::{Error, Result};

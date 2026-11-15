@@ -18,6 +18,13 @@
 //! Everything here runs on the GPU's thread, which made the renderer:
 //! virglrenderer calls back into this module for its GL contexts and fences on
 //! that thread, from inside the calls made to it.
+//!
+//! Venus (`venus_factory`) starts virglrenderer with its Vulkan renderer too,
+//! in its render server, which a build for iOS runs as a thread. It needs
+//! virglrenderer's blob functions, and the guest is offered its capability
+//! set only when they and the renderer started. virglrenderer starts once a
+//! process (see `KEPT`), so a process that started it without Venus cannot
+//! have it later.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -26,13 +33,19 @@ use std::ptr;
 
 use crate_core::display::Rect;
 use crate_core::gpu::{
-    Box3d, Capset, HostSlice, Renderer, RendererFactory, RendererResult, Resource3d, Transfer,
+    Blob, BlobMap, Box3d, CAPSET_VENUS, CAPSET_VIRGL, CAPSET_VIRGL2, Capset, HostSlice,
+    MAP_CACHE_CACHED, Renderer, RendererFactory, RendererResult, Resource3d, Timeline, Transfer,
 };
 use crate_core::{Error, Result, debug, info, warn};
 
-/// A renderer for a virtio-gpu, made on the GPU's thread.
+/// A renderer for a virtio-gpu, made on the GPU's thread: OpenGL ES.
 pub fn factory() -> RendererFactory {
-    Box::new(|| Virgl::new().map(|v| Box::new(v) as Box<dyn Renderer>))
+    Box::new(|| Virgl::new(false).map(|v| Box::new(v) as Box<dyn Renderer>))
+}
+
+/// The same, with Vulkan through Venus when the host has it.
+pub fn venus_factory() -> RendererFactory {
+    Box::new(|| Virgl::new(true).map(|v| Box::new(v) as Box<dyn Renderer>))
 }
 
 type EglDisplay = *mut c_void;
@@ -82,9 +95,11 @@ const GL_UNSIGNED_BYTE: u32 = 0x1401;
 
 // virglrenderer.h
 const VIRGL_RENDERER_USE_GLES: c_int = 1 << 4;
+const VIRGL_RENDERER_VENUS: c_int = 1 << 6;
+const VIRGL_RENDERER_RENDER_SERVER: c_int = 1 << 9;
 const VIRGL_RENDERER_CALLBACKS_VERSION: c_int = 4;
-const CAPSET_VIRGL: u32 = 1;
-const CAPSET_VIRGL2: u32 = 2;
+const VIRGL_RENDERER_CONTEXT_FLAG_CAPSET_ID_MASK: u32 = 0xff;
+const VIRGL_RENDERER_MAP_CACHE_MASK: u32 = 0x0f;
 
 #[repr(C)]
 struct GlContextParam {
@@ -122,6 +137,19 @@ struct ResourceInfo {
     stride: u32,
     drm_fourcc: c_int,
     fd: c_int,
+}
+
+/// virgl_renderer_resource_create_blob_args.
+#[repr(C)]
+struct BlobArgs {
+    res_handle: u32,
+    ctx_id: u32,
+    blob_mem: u32,
+    blob_flags: u32,
+    blob_id: u64,
+    size: u64,
+    iovecs: *const libc::iovec,
+    num_iovs: u32,
 }
 
 #[repr(C)]
@@ -250,6 +278,17 @@ functions!(VirglFunctions {
     virgl_renderer_reset: fn();
 });
 
+// What Venus needs besides: virglrenderer 1.0 and later have them all.
+functions!(BlobFunctions {
+    virgl_renderer_context_create_with_flags: fn(u32, u32, u32, *const c_char) -> c_int;
+    virgl_renderer_resource_create_blob: fn(*const BlobArgs) -> c_int;
+    virgl_renderer_resource_map: fn(u32, *mut *mut c_void, *mut u64) -> c_int;
+    virgl_renderer_resource_unmap: fn(u32) -> c_int;
+    virgl_renderer_resource_get_map_info: fn(u32, *mut u32) -> c_int;
+    virgl_renderer_context_create_fence: fn(u32, u32, u32, u64) -> c_int;
+    virgl_renderer_context_poll: fn(u32);
+});
+
 // The OpenGL ES functions this module calls itself, from eglGetProcAddress.
 functions!(GlFunctions {
     glGenFramebuffers: fn(i32, *mut u32);
@@ -292,6 +331,8 @@ struct Gl {
     surface: EglSurface,
     /// Fences virglrenderer reported done, not yet collected.
     retired: RefCell<Vec<u32>>,
+    /// Context fences reported done: context, ring, fence.
+    retired_rings: RefCell<Vec<(u32, u32, u64)>>,
     /// CRATE_GL_DEBUG: debug contexts, their messages logged.
     debug: bool,
 }
@@ -395,6 +436,12 @@ extern "C" fn write_fence(cookie: *mut c_void, fence: u32) {
     gl.retired.borrow_mut().push(fence);
 }
 
+extern "C" fn write_context_fence(cookie: *mut c_void, context: u32, ring: u32, fence: u64) {
+    // SAFETY: as in write_fence.
+    let gl = unsafe { &*(cookie as *const Gl) };
+    gl.retired_rings.borrow_mut().push((context, ring, fence));
+}
+
 extern "C" fn create_gl_context(
     cookie: *mut c_void,
     _scanout: c_int,
@@ -487,6 +534,8 @@ const EGL_NAMES: &[&str] = &["libEGL.so.1"];
 /// virglrenderer and the EGL state it runs on.
 struct Inner {
     virgl: VirglFunctions,
+    /// With Venus: started with it, and every function it needs there.
+    blobs: Option<BlobFunctions>,
     functions: GlFunctions,
     /// The primary context's framebuffer for reading resources back.
     framebuffer: u32,
@@ -498,16 +547,30 @@ struct Inner {
     backings: HashMap<u32, Box<[libc::iovec]>>,
     /// Fences made and not yet retired, oldest first.
     fences: VecDeque<u64>,
+    /// The same for each context's rings.
+    ring_fences: HashMap<(u32, u8), VecDeque<u64>>,
     _libraries: [Library; 2],
 }
 
 impl Inner {
-    /// Loads the libraries and starts virglrenderer.
-    fn start() -> Result<Self> {
+    /// Loads the libraries and starts virglrenderer, with Venus if asked and
+    /// it can.
+    fn start(venus: bool) -> Result<Self> {
         let egl_library = Library::open(&library_names("CRATE_EGL", EGL_NAMES))?;
         let virgl_library = Library::open(&library_names("CRATE_VIRGLRENDERER", VIRGL_NAMES))?;
         let egl = EglFunctions::load(|name| egl_library.symbol(name))?;
         let virgl = VirglFunctions::load(|name| virgl_library.symbol(name))?;
+        let blobs = if venus {
+            match BlobFunctions::load(|name| virgl_library.symbol(name)) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    warn!("virgl: no Venus: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         if let Ok(set_log) = virgl_library.symbol("virgl_set_log_callback") {
             // SAFETY: virglrenderer's function of that name.
             let set_log = unsafe { std::mem::transmute::<*mut c_void, SetLogCallback>(set_log) };
@@ -572,6 +635,7 @@ impl Inner {
             primary: ptr::null_mut(),
             surface: ptr::null_mut(),
             retired: RefCell::new(Vec::new()),
+            retired_rings: RefCell::new(Vec::new()),
             debug: std::env::var_os("CRATE_GL_DEBUG").is_some(),
         });
         if !extensions
@@ -611,16 +675,27 @@ impl Inner {
             destroy_gl_context,
             make_current,
             get_drm_fd: None,
-            write_context_fence: None,
+            write_context_fence: Some(write_context_fence),
             get_server_fd: None,
             get_egl_display,
         });
         let cookie = &*gl as *const Gl as *mut c_void;
+        let mut blobs = blobs;
+        let mut flags = VIRGL_RENDERER_USE_GLES;
+        if blobs.is_some() {
+            flags |= VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER;
+        }
         // SAFETY: the cookie and callbacks are boxed and live as long as the
         // renderer, which cleans up before dropping them.
-        let status = unsafe {
-            (virgl.virgl_renderer_init)(cookie, VIRGL_RENDERER_USE_GLES, &mut *callbacks)
-        };
+        let mut status = unsafe { (virgl.virgl_renderer_init)(cookie, flags, &mut *callbacks) };
+        if status != 0 && blobs.is_some() {
+            warn!("virgl: virgl_renderer_init with Venus failed ({status}); trying without");
+            blobs = None;
+            // SAFETY: as above.
+            status = unsafe {
+                (virgl.virgl_renderer_init)(cookie, VIRGL_RENDERER_USE_GLES, &mut *callbacks)
+            };
+        }
         if status != 0 {
             gl.make_current(ptr::null_mut());
             // SAFETY: the context made above.
@@ -629,15 +704,29 @@ impl Inner {
                 "virgl_renderer_init failed ({status})"
             )));
         }
+        let venus_up = blobs.is_some() && {
+            let (mut version, mut size) = (0, 0);
+            // SAFETY: two out-parameters.
+            unsafe { (virgl.virgl_renderer_get_cap_set)(CAPSET_VENUS, &mut version, &mut size) };
+            size > 0
+        };
+        if blobs.is_some() && !venus_up {
+            warn!("virgl: Venus started but has no capability set (no Vulkan driver?)");
+        }
         Ok(Inner {
             virgl,
+            blobs: blobs.filter(|_| venus_up),
             functions,
             framebuffer,
             gl,
             _callbacks: callbacks,
-            description: format!("virglrenderer, ANGLE {platform}: {renderer}, {version}"),
+            description: format!(
+                "virglrenderer{}, ANGLE {platform}: {renderer}, {version}",
+                if venus_up { " with Venus" } else { "" }
+            ),
             backings: HashMap::new(),
             fences: VecDeque::new(),
+            ring_fences: HashMap::new(),
             _libraries: [egl_library, virgl_library],
         })
     }
@@ -736,6 +825,7 @@ impl Inner {
     fn resume(&mut self, parked: Parked) {
         self.gl.restore(parked.0);
         self.gl.retired.borrow_mut().clear();
+        self.gl.retired_rings.borrow_mut().clear();
     }
 }
 
@@ -760,19 +850,29 @@ static KEPT: std::sync::Mutex<Option<Kept>> = std::sync::Mutex::new(None);
 /// and kept afterwards.
 pub struct Virgl {
     inner: Option<Inner>,
+    /// The guest is offered Venus.
+    venus: bool,
 }
 
 impl Virgl {
-    pub fn new() -> Result<Self> {
+    /// With `venus`, Vulkan as well when virglrenderer has it.
+    pub fn new(venus: bool) -> Result<Self> {
         let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner()).take();
         let inner = match kept {
             Some(Kept(mut inner, parked)) => {
                 inner.resume(parked);
+                if venus && inner.blobs.is_none() {
+                    warn!("virgl: started without Venus in this process, so it has none now");
+                }
                 inner
             }
-            None => Inner::start()?,
+            None => Inner::start(venus)?,
         };
-        Ok(Virgl { inner: Some(inner) })
+        let venus = venus && inner.blobs.is_some();
+        Ok(Virgl {
+            inner: Some(inner),
+            venus,
+        })
     }
 
     fn inner(&mut self) -> &mut Inner {
@@ -806,7 +906,11 @@ impl Renderer for Virgl {
     }
 
     fn capsets(&self) -> Vec<Capset> {
-        self.inner.as_ref().map(Inner::capsets).unwrap_or_default()
+        let mut capsets = self.inner.as_ref().map(Inner::capsets).unwrap_or_default();
+        if !self.venus {
+            capsets.retain(|c| c.id != CAPSET_VENUS);
+        }
+        capsets
     }
 
     fn fill_capset(&mut self, id: u32, version: u32, out: &mut [u8]) {
@@ -815,6 +919,13 @@ impl Renderer for Virgl {
 
     fn create_context(&mut self, context: u32, name: &[u8]) -> RendererResult<()> {
         self.inner().create_context(context, name)
+    }
+
+    fn create_context_of(&mut self, context: u32, capset: u32, name: &[u8]) -> RendererResult<()> {
+        if capset == CAPSET_VENUS && !self.venus {
+            return Err("no Venus".into());
+        }
+        self.inner().create_context_of(context, capset, name)
     }
 
     fn destroy_context(&mut self, context: u32) {
@@ -850,6 +961,19 @@ impl Renderer for Virgl {
         self.inner().detach_backing(resource)
     }
 
+    unsafe fn create_blob(&mut self, blob: &Blob, backing: Vec<HostSlice>) -> RendererResult<()> {
+        // SAFETY: the caller's promise, passed on.
+        unsafe { self.inner().create_blob(blob, backing) }
+    }
+
+    fn map_blob(&mut self, resource: u32) -> RendererResult<BlobMap> {
+        self.inner().map_blob(resource)
+    }
+
+    fn unmap_blob(&mut self, resource: u32) {
+        self.inner().unmap_blob(resource)
+    }
+
     fn transfer_to_host(&mut self, transfer: &Transfer) -> RendererResult<()> {
         self.inner().transfer_to_host(transfer)
     }
@@ -862,11 +986,11 @@ impl Renderer for Virgl {
         self.inner().submit(context, commands)
     }
 
-    fn create_fence(&mut self, fence: u64, context: u32) -> RendererResult<()> {
-        self.inner().create_fence(fence, context)
+    fn create_fence(&mut self, fence: u64, context: u32, timeline: Timeline) -> RendererResult<()> {
+        self.inner().create_fence(fence, context, timeline)
     }
 
-    fn poll(&mut self) -> Vec<u64> {
+    fn poll(&mut self) -> Vec<(Timeline, u64)> {
         self.inner().poll()
     }
 
@@ -892,8 +1016,9 @@ impl Renderer for Virgl {
 /// The renderer's work, which `Virgl` passes on.
 impl Inner {
     fn capsets(&self) -> Vec<Capset> {
-        [CAPSET_VIRGL, CAPSET_VIRGL2]
+        [CAPSET_VIRGL, CAPSET_VIRGL2, CAPSET_VENUS]
             .iter()
+            .filter(|&&id| id != CAPSET_VENUS || self.blobs.is_some())
             .filter_map(|&id| {
                 let (mut max_version, mut max_size) = (0, 0);
                 // SAFETY: two out-parameters.
@@ -937,6 +1062,23 @@ impl Inner {
         };
         self.gl.restore(previous);
         status("context_create", code)
+    }
+
+    fn create_context_of(&mut self, context: u32, capset: u32, name: &[u8]) -> RendererResult<()> {
+        let blobs = self.blobs.as_ref().ok_or("no contexts by capability set")?;
+        // As for create_context: what was current goes back.
+        let previous = self.gl.current();
+        // SAFETY: a name of that many bytes.
+        let code = unsafe {
+            (blobs.virgl_renderer_context_create_with_flags)(
+                context,
+                capset & VIRGL_RENDERER_CONTEXT_FLAG_CAPSET_ID_MASK,
+                name.len() as u32,
+                name.as_ptr().cast(),
+            )
+        };
+        self.gl.restore(previous);
+        status("context_create_with_flags", code)
     }
 
     fn destroy_context(&mut self, context: u32) {
@@ -1015,6 +1157,72 @@ impl Inner {
         self.detach(resource);
     }
 
+    unsafe fn create_blob(&mut self, blob: &Blob, backing: Vec<HostSlice>) -> RendererResult<()> {
+        let blobs = self.blobs.as_ref().ok_or("no blob resources")?;
+        let iov: Box<[libc::iovec]> = backing
+            .iter()
+            .map(|s| libc::iovec {
+                iov_base: s.ptr.cast(),
+                iov_len: s.len,
+            })
+            .collect();
+        let args = BlobArgs {
+            res_handle: blob.id,
+            ctx_id: blob.context,
+            blob_mem: blob.mem,
+            blob_flags: blob.flags,
+            blob_id: blob.blob_id,
+            size: blob.size,
+            iovecs: if iov.is_empty() {
+                ptr::null()
+            } else {
+                iov.as_ptr()
+            },
+            num_iovs: iov.len() as u32,
+        };
+        // SAFETY: valid arguments; the caller keeps the slices valid until the
+        // resource goes, and the iovec array is kept in `backings` until then.
+        let code = unsafe { (blobs.virgl_renderer_resource_create_blob)(&args) };
+        status("resource_create_blob", code)?;
+        if !iov.is_empty() {
+            self.backings.insert(blob.id, iov);
+        }
+        Ok(())
+    }
+
+    fn map_blob(&mut self, resource: u32) -> RendererResult<BlobMap> {
+        let blobs = self.blobs.as_ref().ok_or("no blob resources")?;
+        let (mut map, mut len) = (ptr::null_mut(), 0u64);
+        // SAFETY: two out-parameters.
+        let code = unsafe { (blobs.virgl_renderer_resource_map)(resource, &mut map, &mut len) };
+        status("resource_map", code)?;
+        if map.is_null() || len == 0 {
+            // SAFETY: undoing the map just made.
+            unsafe { (blobs.virgl_renderer_resource_unmap)(resource) };
+            return Err(format!("resource {resource} mapped to nothing"));
+        }
+        let mut info = 0u32;
+        // SAFETY: an out-parameter.
+        let code = unsafe { (blobs.virgl_renderer_resource_get_map_info)(resource, &mut info) };
+        let caching = if code == 0 {
+            info & VIRGL_RENDERER_MAP_CACHE_MASK
+        } else {
+            MAP_CACHE_CACHED
+        };
+        Ok(BlobMap {
+            ptr: map.cast(),
+            len,
+            caching,
+        })
+    }
+
+    fn unmap_blob(&mut self, resource: u32) {
+        if let Some(blobs) = &self.blobs {
+            // SAFETY: virglrenderer checks the id.
+            unsafe { (blobs.virgl_renderer_resource_unmap)(resource) };
+        }
+    }
+
     fn transfer_to_host(&mut self, t: &Transfer) -> RendererResult<()> {
         let mut region = t.region;
         // SAFETY: no iovec: the resource's attached backing is used.
@@ -1065,7 +1273,20 @@ impl Inner {
         status("submit_cmd", code)
     }
 
-    fn create_fence(&mut self, fence: u64, context: u32) -> RendererResult<()> {
+    fn create_fence(&mut self, fence: u64, context: u32, timeline: Timeline) -> RendererResult<()> {
+        if let Timeline::Ring { context, ring } = timeline {
+            let blobs = self.blobs.as_ref().ok_or("no fences on rings")?;
+            // SAFETY: a plain call.
+            let code = unsafe {
+                (blobs.virgl_renderer_context_create_fence)(context, 0, ring as u32, fence)
+            };
+            status("context_create_fence", code)?;
+            self.ring_fences
+                .entry((context, ring))
+                .or_default()
+                .push_back(fence);
+            return Ok(());
+        }
         // virglrenderer's fences are 32 bits; poll matches them back up.
         // SAFETY: a plain call.
         let code =
@@ -1075,9 +1296,18 @@ impl Inner {
         Ok(())
     }
 
-    fn poll(&mut self) -> Vec<u64> {
+    fn poll(&mut self) -> Vec<(Timeline, u64)> {
         // SAFETY: a plain call; it may call write_fence.
         unsafe { (self.virgl.virgl_renderer_poll)() };
+        if let Some(blobs) = &self.blobs {
+            let mut contexts: Vec<u32> = self.ring_fences.keys().map(|&(c, _)| c).collect();
+            contexts.sort_unstable();
+            contexts.dedup();
+            for context in contexts {
+                // SAFETY: a plain call; it may call write_context_fence.
+                unsafe { (blobs.virgl_renderer_context_poll)(context) };
+            }
+        }
         let retired = std::mem::take(&mut *self.gl.retired.borrow_mut());
         let mut done = Vec::new();
         for low in retired {
@@ -1086,10 +1316,33 @@ impl Inner {
                 continue;
             }
             while let Some(f) = self.fences.pop_front() {
-                done.push(f);
+                done.push((Timeline::Device, f));
                 if f as u32 == low {
                     break;
                 }
+            }
+        }
+        let rings = std::mem::take(&mut *self.gl.retired_rings.borrow_mut());
+        for (context, ring, fence) in rings {
+            let Ok(ring) = u8::try_from(ring) else {
+                continue;
+            };
+            let key = (context, ring);
+            let Some(queue) = self.ring_fences.get_mut(&key) else {
+                continue;
+            };
+            if !queue.contains(&fence) {
+                continue;
+            }
+            while let Some(f) = queue.pop_front() {
+                if f == fence {
+                    break;
+                }
+            }
+            // The device retires the earlier ones with it.
+            done.push((Timeline::Ring { context, ring }, fence));
+            if queue.is_empty() {
+                self.ring_fences.remove(&key);
             }
         }
         done
@@ -1194,7 +1447,9 @@ impl Inner {
             self.detach(resource);
         }
         self.fences.clear();
+        self.ring_fences.clear();
         self.gl.retired.borrow_mut().clear();
+        self.gl.retired_rings.borrow_mut().clear();
         // SAFETY: a plain call.
         unsafe { (self.virgl.virgl_renderer_reset)() };
     }

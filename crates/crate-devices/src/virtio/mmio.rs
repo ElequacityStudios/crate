@@ -2,9 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The virtio-mmio transport, version 2 (VIRTIO 1.2, section 4.2): a register
+//! The virtio-mmio transport, version 2 (VIRTIO 1.3, section 4.2): a register
 //! window per device, described to the guest by a "virtio,mmio" device-tree
-//! node, with one level-sensitive interrupt.
+//! node, with one level-sensitive interrupt, and the device's shared memory
+//! regions found through SHMSel.
 
 use std::sync::{Arc, Mutex};
 
@@ -48,6 +49,8 @@ const REG_QUEUE_DEVICE_LOW: u64 = 0x0a0;
 const REG_QUEUE_DEVICE_HIGH: u64 = 0x0a4;
 const REG_SHM_SEL: u64 = 0x0ac;
 const REG_SHM_LEN_LOW: u64 = 0x0b0;
+const REG_SHM_LEN_HIGH: u64 = 0x0b4;
+const REG_SHM_BASE_LOW: u64 = 0x0b8;
 const REG_SHM_BASE_HIGH: u64 = 0x0bc;
 const REG_CONFIG_GENERATION: u64 = 0x0fc;
 const REG_CONFIG: u64 = 0x100;
@@ -61,9 +64,17 @@ struct Inner {
     queues: Vec<QueueConfig>,
     status: u32,
     active: bool,
+    shm_sel: u32,
 }
 
 impl Inner {
+    /// The selected shared memory region.
+    fn shm(&self) -> Option<(u64, u64)> {
+        u8::try_from(self.shm_sel)
+            .ok()
+            .and_then(|id| self.device.shared_memory(id))
+    }
+
     fn queue(&mut self) -> Option<&mut QueueConfig> {
         self.queues.get_mut(self.queue_sel as usize)
     }
@@ -79,6 +90,7 @@ impl Inner {
         }
         self.status = 0;
         self.active = false;
+        self.shm_sel = 0;
     }
 }
 
@@ -101,6 +113,7 @@ impl VirtioMmio {
                 queues,
                 status: 0,
                 active: false,
+                shm_sel: 0,
             }),
             interrupt: Interrupt::new(irq),
             memory,
@@ -181,8 +194,13 @@ impl MmioDevice for VirtioMmio {
                 .is_some_and(|q| q.ready) as u32,
             REG_INTERRUPT_STATUS => self.interrupt.status(),
             REG_STATUS => inner.status,
-            // No shared memory regions: a length of all ones says so.
-            REG_SHM_LEN_LOW..=REG_SHM_BASE_HIGH => u32::MAX,
+            // A region that is not there has a length of all ones.
+            REG_SHM_LEN_LOW => inner.shm().map_or(u32::MAX, |(_, len)| len as u32),
+            REG_SHM_LEN_HIGH => inner.shm().map_or(u32::MAX, |(_, len)| (len >> 32) as u32),
+            REG_SHM_BASE_LOW => inner.shm().map_or(u32::MAX, |(base, _)| base as u32),
+            REG_SHM_BASE_HIGH => inner
+                .shm()
+                .map_or(u32::MAX, |(base, _)| (base >> 32) as u32),
             REG_CONFIG_GENERATION => 0,
             _ => 0,
         };
@@ -259,7 +277,7 @@ impl MmioDevice for VirtioMmio {
             }
             REG_INTERRUPT_ACK => self.interrupt.acknowledge(v as u32),
             REG_STATUS => self.set_status(&mut inner, v as u32),
-            REG_SHM_SEL => {}
+            REG_SHM_SEL => inner.shm_sel = v as u32,
             _ => {}
         }
     }
@@ -307,6 +325,9 @@ mod tests {
         fn reset(&mut self) {
             self.active = None;
             self.resets += 1;
+        }
+        fn shared_memory(&self, id: u8) -> Option<(u64, u64)> {
+            (id == 1).then_some((0xe_0000_0000, 0x2_0000_0000))
         }
     }
 
@@ -362,7 +383,22 @@ mod tests {
         assert_eq!(dev.read(REG_QUEUE_NUM_MAX, 4), 0, "no third queue");
         assert_eq!(dev.read(REG_CONFIG + 2, 2), 0x0403);
         assert_eq!(dev.read(REG_CONFIG + 4, 4), 0x0807_0605);
-        assert_eq!(dev.read(REG_SHM_LEN_LOW, 4), 0xffff_ffff);
+        assert_eq!(dev.read(REG_SHM_LEN_LOW, 4), 0xffff_ffff, "no region 0");
+        assert_eq!(dev.read(REG_SHM_LEN_HIGH, 4), 0xffff_ffff);
+    }
+
+    #[test]
+    fn reports_its_shared_memory_regions() {
+        let (dev, _, _) = transport();
+        dev.write(REG_SHM_SEL, 4, 1);
+        assert_eq!(dev.read(REG_SHM_LEN_LOW, 4), 0);
+        assert_eq!(dev.read(REG_SHM_LEN_HIGH, 4), 2);
+        assert_eq!(dev.read(REG_SHM_BASE_LOW, 4), 0);
+        assert_eq!(dev.read(REG_SHM_BASE_HIGH, 4), 0xe);
+        dev.write(REG_SHM_SEL, 4, 2);
+        assert_eq!(dev.read(REG_SHM_LEN_LOW, 4), 0xffff_ffff, "no region 2");
+        dev.write(REG_SHM_SEL, 4, 0x101);
+        assert_eq!(dev.read(REG_SHM_LEN_LOW, 4), 0xffff_ffff, "ids are 8 bits");
     }
 
     #[test]
