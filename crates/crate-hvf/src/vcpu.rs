@@ -240,8 +240,8 @@ fn granule_4k() -> Option<Granule> {
 
 /// A window's mappings as the VM's own: each is a hypervisor mapping, which
 /// the framework drops from every vCPU before `hv_vm_unmap` returns. Whole
-/// pages only, so the tail of a mapping that ends inside a page stays out
-/// (accesses there read as zero).
+/// pages only: a mapping that ends inside a page is refused, since its tail
+/// would be missing, and a pair or vector access there stops the VM.
 struct HvfWindows {
     page: u64,
     /// What each mapping got, by guest address.
@@ -250,8 +250,9 @@ struct HvfWindows {
 
 impl crate_core::window::WindowBackend for HvfWindows {
     fn map(&self, gpa: u64, host: *mut u8, len: u64) -> Result<()> {
-        let size = (len / self.page * self.page) as usize;
-        if gpa % self.page != 0 || host as u64 % self.page != 0 || size == 0 {
+        let size = len as usize;
+        if gpa % self.page != 0 || host as u64 % self.page != 0 || len % self.page != 0 || len == 0
+        {
             return Err(Error::InvalidArgument(format!(
                 "{len:#x} bytes at {host:?} to {gpa:#x}: hvf maps {:#x}-byte pages",
                 self.page
