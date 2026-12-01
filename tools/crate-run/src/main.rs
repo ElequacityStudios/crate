@@ -40,9 +40,10 @@ usage: crate-run --kernel IMAGE [options]
                            forward a host port into the guest (implies --net;
                            ADDR defaults to 127.0.0.1)
   --virtio-console PATH    a virtio console (hvc0) on a Unix socket at PATH
-  --display 2d|virgl       a virtio-gpu screen, with a keyboard and a tablet;
+  --display 2d|virgl|venus a virtio-gpu screen, with a keyboard and a tablet;
                            virgl renders the guest's OpenGL ES on the host's
-                           GPU (falls back to 2d if it cannot start)
+                           GPU (falls back to 2d if it cannot start); venus
+                           adds Vulkan through Venus (falls back to virgl)
   --modes WxH[,WxH...]     the display's modes, the preferred first (default
                            1024x768,640x480,800x600,1280x960)
   --vnc PATH               a VNC server for the display on a Unix socket
@@ -78,6 +79,7 @@ struct Args {
 enum Gpu {
     TwoD,
     Virgl,
+    Venus,
 }
 
 fn parse_modes(spec: &str) -> std::result::Result<Vec<Mode>, String> {
@@ -194,7 +196,10 @@ fn parse(mut it: impl Iterator<Item = String>) -> std::result::Result<Args, Stri
                 args.display = Some(match value()?.as_str() {
                     "2d" => Gpu::TwoD,
                     "virgl" => Gpu::Virgl,
-                    other => return Err(format!("--display {other}: expected 2d or virgl")),
+                    "venus" => Gpu::Venus,
+                    other => {
+                        return Err(format!("--display {other}: expected 2d, virgl or venus"));
+                    }
                 })
             }
             "--modes" => args.modes = parse_modes(&value()?)?,
@@ -387,7 +392,12 @@ fn run(args: Args) -> Result<StopReason> {
         displays.push(DisplayConfig {
             modes: args.modes.clone(),
             sink: server.clone(),
-            renderer: (gpu == Gpu::Virgl).then(crate_host::virgl::factory),
+            renderer: match gpu {
+                Gpu::TwoD => None,
+                Gpu::Virgl => Some(crate_host::virgl::factory()),
+                Gpu::Venus => Some(crate_host::virgl::venus_factory()),
+            },
+            venus: gpu == Gpu::Venus,
         });
         server
     });

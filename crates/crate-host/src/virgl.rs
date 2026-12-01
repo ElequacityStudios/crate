@@ -18,21 +18,39 @@
 //! Everything here runs on the GPU's thread, which made the renderer:
 //! virglrenderer calls back into this module for its GL contexts and fences on
 //! that thread, from inside the calls made to it.
+//!
+//! Venus (`venus_factory`) starts virglrenderer with its Vulkan renderer too,
+//! in its render server, which a build for iOS runs as a thread. It needs
+//! virglrenderer's blob functions, and the guest is offered its capability
+//! set only when they and the renderer started. virglrenderer starts once a
+//! process (see `KEPT`), so a process that started it without Venus cannot
+//! have it later.
+//!
+//! For the same reason the host's GPU, once lost, stays lost for the process
+//! (see `LOST`): OpenGL is off from then on, and Venus goes on.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate_core::display::Rect;
 use crate_core::gpu::{
-    Box3d, Capset, HostSlice, Renderer, RendererFactory, RendererResult, Resource3d, Transfer,
+    BLOB_MEM_GUEST, Blob, BlobMap, Box3d, CAPSET_VENUS, CAPSET_VIRGL, CAPSET_VIRGL2, Capset,
+    HostSlice, MAP_CACHE_CACHED, Renderer, RendererFactory, RendererResult, Resource3d, Timeline,
+    Transfer,
 };
-use crate_core::{Error, Result, debug, info, warn};
+use crate_core::{Error, Result, debug, error, info, warn};
 
-/// A renderer for a virtio-gpu, made on the GPU's thread.
+/// A renderer for a virtio-gpu, made on the GPU's thread: OpenGL ES.
 pub fn factory() -> RendererFactory {
-    Box::new(|| Virgl::new().map(|v| Box::new(v) as Box<dyn Renderer>))
+    Box::new(|| Virgl::new(false).map(|v| Box::new(v) as Box<dyn Renderer>))
+}
+
+/// The same, with Vulkan through Venus when the host has it.
+pub fn venus_factory() -> RendererFactory {
+    Box::new(|| Virgl::new(true).map(|v| Box::new(v) as Box<dyn Renderer>))
 }
 
 type EglDisplay = *mut c_void;
@@ -42,6 +60,8 @@ type EglSurface = *mut c_void;
 
 const EGL_NONE: i32 = 0x3038;
 const EGL_SUCCESS: i32 = 0x3000;
+const EGL_CONTEXT_LOST: i32 = 0x300e;
+const GL_CONTEXT_LOST: u32 = 0x0507;
 const EGL_VENDOR: i32 = 0x3053;
 const EGL_EXTENSIONS: i32 = 0x3055;
 const EGL_OPENGL_ES_API: u32 = 0x30a0;
@@ -82,9 +102,11 @@ const GL_UNSIGNED_BYTE: u32 = 0x1401;
 
 // virglrenderer.h
 const VIRGL_RENDERER_USE_GLES: c_int = 1 << 4;
+const VIRGL_RENDERER_VENUS: c_int = 1 << 6;
+const VIRGL_RENDERER_RENDER_SERVER: c_int = 1 << 9;
 const VIRGL_RENDERER_CALLBACKS_VERSION: c_int = 4;
-const CAPSET_VIRGL: u32 = 1;
-const CAPSET_VIRGL2: u32 = 2;
+const VIRGL_RENDERER_CONTEXT_FLAG_CAPSET_ID_MASK: u32 = 0xff;
+const VIRGL_RENDERER_MAP_CACHE_MASK: u32 = 0x0f;
 
 #[repr(C)]
 struct GlContextParam {
@@ -122,6 +144,19 @@ struct ResourceInfo {
     stride: u32,
     drm_fourcc: c_int,
     fd: c_int,
+}
+
+/// virgl_renderer_resource_create_blob_args.
+#[repr(C)]
+struct BlobArgs {
+    res_handle: u32,
+    ctx_id: u32,
+    blob_mem: u32,
+    blob_flags: u32,
+    blob_id: u64,
+    size: u64,
+    iovecs: *const libc::iovec,
+    num_iovs: u32,
 }
 
 #[repr(C)]
@@ -250,6 +285,17 @@ functions!(VirglFunctions {
     virgl_renderer_reset: fn();
 });
 
+// What Venus needs besides: virglrenderer 1.0 and later have them all.
+functions!(BlobFunctions {
+    virgl_renderer_context_create_with_flags: fn(u32, u32, u32, *const c_char) -> c_int;
+    virgl_renderer_resource_create_blob: fn(*const BlobArgs) -> c_int;
+    virgl_renderer_resource_map: fn(u32, *mut *mut c_void, *mut u64) -> c_int;
+    virgl_renderer_resource_unmap: fn(u32) -> c_int;
+    virgl_renderer_resource_get_map_info: fn(u32, *mut u32) -> c_int;
+    virgl_renderer_context_create_fence: fn(u32, u32, u32, u64) -> c_int;
+    virgl_renderer_context_poll: fn(u32);
+});
+
 // The OpenGL ES functions this module calls itself, from eglGetProcAddress.
 functions!(GlFunctions {
     glGenFramebuffers: fn(i32, *mut u32);
@@ -292,14 +338,57 @@ struct Gl {
     surface: EglSurface,
     /// Fences virglrenderer reported done, not yet collected.
     retired: RefCell<Vec<u32>>,
+    /// Context fences reported done: context, ring, fence.
+    retired_rings: RefCell<Vec<(u32, u32, u64)>>,
     /// CRATE_GL_DEBUG: debug contexts, their messages logged.
     debug: bool,
 }
 
+/// Set for the rest of the process once ANGLE reports its context lost, as
+/// after a GPU timeout. Its device is gone then, and so is every GL object
+/// virglrenderer made; nothing makes them again, since virglrenderer cannot
+/// be started afresh (see `KEPT`). Resetting it then fails to make its host
+/// context and leaves it NULL, and the reset after that crashes.
+///
+/// Nor can virglrenderer's GL code run at all. Every switch of context fails
+/// and ANGLE's display answers no query, so libepoxy finds no EGL context and
+/// sends any GL function it has not looked up before to the system's OpenGL,
+/// which has no context either and crashes. Destroying a virgl context does
+/// that, for one.
+///
+/// So from then on nothing reaches virglrenderer's GL code. There's no new GL
+/// context, resource, blob or transfer, and no reset. The virgl contexts and
+/// whatever OpenGL may hold stay as they are, never destroyed. The fences of
+/// the device and of virgl contexts retire at once. Venus contexts have
+/// devices of their own and go on. Later machines in the process get 2D.
+static LOST: AtomicBool = AtomicBool::new(false);
+
+fn lost() -> bool {
+    LOST.load(Ordering::Acquire)
+}
+
+const GPU_LOST: &str = "the host's GPU was lost earlier in this process";
+
+/// Marks the GPU lost, saying so the first time.
+fn lose() {
+    if !LOST.swap(true, Ordering::AcqRel) {
+        error!(
+            "virgl: the host's GPU stopped (its OpenGL context was lost, as after a GPU \
+             timeout): OpenGL is off until the app starts again, and later machines get 2D"
+        );
+    }
+}
+
 impl Gl {
+    /// EGL's last error, as text; one that says the context was lost marks
+    /// the GPU lost.
     fn error(&self) -> String {
         // SAFETY: a plain EGL query.
-        format!("EGL error {:#x}", unsafe { (self.egl.eglGetError)() })
+        let code = unsafe { (self.egl.eglGetError)() };
+        if code == EGL_CONTEXT_LOST {
+            lose();
+        }
+        format!("EGL error {code:#x}")
     }
 
     fn create_context(&self, share: EglContext, major: i32, minor: i32) -> EglContext {
@@ -395,6 +484,12 @@ extern "C" fn write_fence(cookie: *mut c_void, fence: u32) {
     gl.retired.borrow_mut().push(fence);
 }
 
+extern "C" fn write_context_fence(cookie: *mut c_void, context: u32, ring: u32, fence: u64) {
+    // SAFETY: as in write_fence.
+    let gl = unsafe { &*(cookie as *const Gl) };
+    gl.retired_rings.borrow_mut().push((context, ring, fence));
+}
+
 extern "C" fn create_gl_context(
     cookie: *mut c_void,
     _scanout: c_int,
@@ -436,10 +531,17 @@ extern "C" fn make_current(cookie: *mut c_void, _scanout: c_int, context: *mut c
     if gl.debug {
         debug!("virgl: current {context:?}");
     }
+    // Once the GPU is lost every switch fails, which was said once.
+    if lost() {
+        return -1;
+    }
     if gl.make_current(context) {
         0
     } else {
-        warn!("virgl: eglMakeCurrent({context:?}): {}", gl.error());
+        let error = gl.error();
+        if !lost() {
+            warn!("virgl: eglMakeCurrent({context:?}): {error}");
+        }
         -1
     }
 }
@@ -456,10 +558,16 @@ extern "C" fn log_message(level: c_int, message: *const c_char, _: *mut c_void) 
     // SAFETY: virglrenderer passes a C string.
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let text = text.trim_end();
-    // virgl_log_level_flags: debug, info, warning, error.
+    // Once the GPU is lost, its GL errors come with every command.
+    if lost() {
+        debug!("virglrenderer: {text}");
+        return;
+    }
+    // virgl_log_level_flags: debug (0), info, warning, error.
     match level {
-        3 => warn!("virglrenderer: {text}"),
-        2 => info!("virglrenderer: {text}"),
+        3.. => error!("virglrenderer: {text}"),
+        2 => warn!("virglrenderer: {text}"),
+        1 => info!("virglrenderer: {text}"),
         _ => debug!("virglrenderer: {text}"),
     }
 }
@@ -487,6 +595,8 @@ const EGL_NAMES: &[&str] = &["libEGL.so.1"];
 /// virglrenderer and the EGL state it runs on.
 struct Inner {
     virgl: VirglFunctions,
+    /// With Venus: started with it, and every function it needs there.
+    blobs: Option<BlobFunctions>,
     functions: GlFunctions,
     /// The primary context's framebuffer for reading resources back.
     framebuffer: u32,
@@ -498,16 +608,38 @@ struct Inner {
     backings: HashMap<u32, Box<[libc::iovec]>>,
     /// Fences made and not yet retired, oldest first.
     fences: VecDeque<u64>,
+    /// The same for each context's rings.
+    ring_fences: HashMap<(u32, u8), VecDeque<u64>>,
+    /// The last fence of each ring of a context destroyed with fences
+    /// pending, which the next poll counts done (`destroy_context`).
+    dropped_rings: Vec<(Timeline, u64)>,
+    /// Each context virglrenderer has, with its capability set.
+    contexts: HashMap<u32, u32>,
+    /// Resources OpenGL may hold: made by virgl, or attached to a virgl
+    /// context (which may give it a texture). Once the GPU is lost they stay.
+    gl_resources: HashSet<u32>,
     _libraries: [Library; 2],
 }
 
 impl Inner {
-    /// Loads the libraries and starts virglrenderer.
-    fn start() -> Result<Self> {
+    /// Loads the libraries and starts virglrenderer, with Venus if asked and
+    /// it can.
+    fn start(venus: bool) -> Result<Self> {
         let egl_library = Library::open(&library_names("CRATE_EGL", EGL_NAMES))?;
         let virgl_library = Library::open(&library_names("CRATE_VIRGLRENDERER", VIRGL_NAMES))?;
         let egl = EglFunctions::load(|name| egl_library.symbol(name))?;
         let virgl = VirglFunctions::load(|name| virgl_library.symbol(name))?;
+        let blobs = if venus {
+            match BlobFunctions::load(|name| virgl_library.symbol(name)) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    warn!("virgl: no Venus: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         if let Ok(set_log) = virgl_library.symbol("virgl_set_log_callback") {
             // SAFETY: virglrenderer's function of that name.
             let set_log = unsafe { std::mem::transmute::<*mut c_void, SetLogCallback>(set_log) };
@@ -572,6 +704,7 @@ impl Inner {
             primary: ptr::null_mut(),
             surface: ptr::null_mut(),
             retired: RefCell::new(Vec::new()),
+            retired_rings: RefCell::new(Vec::new()),
             debug: std::env::var_os("CRATE_GL_DEBUG").is_some(),
         });
         if !extensions
@@ -611,16 +744,27 @@ impl Inner {
             destroy_gl_context,
             make_current,
             get_drm_fd: None,
-            write_context_fence: None,
+            write_context_fence: Some(write_context_fence),
             get_server_fd: None,
             get_egl_display,
         });
         let cookie = &*gl as *const Gl as *mut c_void;
+        let mut blobs = blobs;
+        let mut flags = VIRGL_RENDERER_USE_GLES;
+        if blobs.is_some() {
+            flags |= VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER;
+        }
         // SAFETY: the cookie and callbacks are boxed and live as long as the
         // renderer, which cleans up before dropping them.
-        let status = unsafe {
-            (virgl.virgl_renderer_init)(cookie, VIRGL_RENDERER_USE_GLES, &mut *callbacks)
-        };
+        let mut status = unsafe { (virgl.virgl_renderer_init)(cookie, flags, &mut *callbacks) };
+        if status != 0 && blobs.is_some() {
+            warn!("virgl: virgl_renderer_init with Venus failed ({status}); trying without");
+            blobs = None;
+            // SAFETY: as above.
+            status = unsafe {
+                (virgl.virgl_renderer_init)(cookie, VIRGL_RENDERER_USE_GLES, &mut *callbacks)
+            };
+        }
         if status != 0 {
             gl.make_current(ptr::null_mut());
             // SAFETY: the context made above.
@@ -629,17 +773,47 @@ impl Inner {
                 "virgl_renderer_init failed ({status})"
             )));
         }
+        let venus_up = blobs.is_some() && {
+            let (mut version, mut size) = (0, 0);
+            // SAFETY: two out-parameters.
+            unsafe { (virgl.virgl_renderer_get_cap_set)(CAPSET_VENUS, &mut version, &mut size) };
+            size > 0
+        };
+        if blobs.is_some() && !venus_up {
+            warn!("virgl: Venus started but has no capability set (no Vulkan driver?)");
+        }
         Ok(Inner {
             virgl,
+            blobs: blobs.filter(|_| venus_up),
             functions,
             framebuffer,
             gl,
             _callbacks: callbacks,
-            description: format!("virglrenderer, ANGLE {platform}: {renderer}, {version}"),
+            description: format!(
+                "virglrenderer{}, ANGLE {platform}: {renderer}, {version}",
+                if venus_up { " with Venus" } else { "" }
+            ),
             backings: HashMap::new(),
             fences: VecDeque::new(),
+            ring_fences: HashMap::new(),
+            dropped_rings: Vec::new(),
+            contexts: HashMap::new(),
+            gl_resources: HashSet::new(),
             _libraries: [egl_library, virgl_library],
         })
+    }
+
+    /// Whether `context` is a Venus context, which needs no OpenGL. Once the
+    /// GPU is lost any other is left alone: a virgl context, or one
+    /// virglrenderer doesn't have.
+    fn venus_context(&self, context: u32) -> bool {
+        self.contexts.get(&context) == Some(&CAPSET_VENUS)
+    }
+
+    /// Whether a call for `context` would run virglrenderer's GL code on a
+    /// lost GPU.
+    fn gl_lost(&self, context: u32) -> bool {
+        lost() && !self.venus_context(context)
     }
 
     fn detach(&mut self, resource: u32) {
@@ -731,11 +905,46 @@ impl Inner {
         Parked(current)
     }
 
+    /// Whether the primary context still works: whether it can be made
+    /// current, and a GL call on it does not say the context was lost (a lost
+    /// context can still be made current). False marks the GPU lost if it was.
+    fn alive(&self) -> bool {
+        if lost() {
+            return false;
+        }
+        let gl = &self.gl;
+        let previous = gl.current();
+        let switch = previous.0 != gl.primary;
+        if !switch || gl.make_current(gl.primary) {
+            let f = &self.functions;
+            // SAFETY: plain GL queries, with the primary current. `read`
+            // takes its own errors on the primary, so the one to see here is
+            // the one a lost context gives every call.
+            let error = unsafe {
+                (f.glGetString)(GL_VERSION);
+                (f.glGetError)()
+            };
+            if error == GL_CONTEXT_LOST {
+                lose();
+            }
+        } else {
+            let error = gl.error();
+            if !lost() {
+                warn!("virgl: eglMakeCurrent(primary): {error}");
+            }
+        }
+        if switch {
+            gl.restore(previous);
+        }
+        !lost()
+    }
+
     /// Takes the renderer up on this thread: what was current when it was
     /// parked is current again, as virglrenderer believes.
     fn resume(&mut self, parked: Parked) {
         self.gl.restore(parked.0);
         self.gl.retired.borrow_mut().clear();
+        self.gl.retired_rings.borrow_mut().clear();
     }
 }
 
@@ -760,19 +969,41 @@ static KEPT: std::sync::Mutex<Option<Kept>> = std::sync::Mutex::new(None);
 /// and kept afterwards.
 pub struct Virgl {
     inner: Option<Inner>,
+    /// The guest is offered Venus.
+    venus: bool,
 }
 
 impl Virgl {
-    pub fn new() -> Result<Self> {
+    /// With `venus`, the guest is offered Vulkan as well when virglrenderer
+    /// has it. virglrenderer itself starts with Venus whenever it can, for
+    /// every machine: it starts once per process, and a machine that has
+    /// Venus off must not leave every later one without it. A machine
+    /// without it only has the capability set hidden (`capsets`).
+    pub fn new(venus: bool) -> Result<Self> {
+        if lost() {
+            return Err(Error::Unsupported(GPU_LOST.into()));
+        }
         let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner()).take();
         let inner = match kept {
             Some(Kept(mut inner, parked)) => {
                 inner.resume(parked);
+                if !inner.alive() {
+                    let parked = inner.park();
+                    *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Kept(inner, parked));
+                    return Err(Error::Unsupported(GPU_LOST.into()));
+                }
+                if venus && inner.blobs.is_none() {
+                    warn!("virgl: Venus didn't start in this process, so it has none now");
+                }
                 inner
             }
-            None => Inner::start()?,
+            None => Inner::start(true)?,
         };
-        Ok(Virgl { inner: Some(inner) })
+        let venus = venus && inner.blobs.is_some();
+        Ok(Virgl {
+            inner: Some(inner),
+            venus,
+        })
     }
 
     fn inner(&mut self) -> &mut Inner {
@@ -806,7 +1037,11 @@ impl Renderer for Virgl {
     }
 
     fn capsets(&self) -> Vec<Capset> {
-        self.inner.as_ref().map(Inner::capsets).unwrap_or_default()
+        let mut capsets = self.inner.as_ref().map(Inner::capsets).unwrap_or_default();
+        if !self.venus {
+            capsets.retain(|c| c.id != CAPSET_VENUS);
+        }
+        capsets
     }
 
     fn fill_capset(&mut self, id: u32, version: u32, out: &mut [u8]) {
@@ -815,6 +1050,13 @@ impl Renderer for Virgl {
 
     fn create_context(&mut self, context: u32, name: &[u8]) -> RendererResult<()> {
         self.inner().create_context(context, name)
+    }
+
+    fn create_context_of(&mut self, context: u32, capset: u32, name: &[u8]) -> RendererResult<()> {
+        if capset == CAPSET_VENUS && !self.venus {
+            return Err("no Venus".into());
+        }
+        self.inner().create_context_of(context, capset, name)
     }
 
     fn destroy_context(&mut self, context: u32) {
@@ -850,6 +1092,19 @@ impl Renderer for Virgl {
         self.inner().detach_backing(resource)
     }
 
+    unsafe fn create_blob(&mut self, blob: &Blob, backing: Vec<HostSlice>) -> RendererResult<()> {
+        // SAFETY: the caller's promise, passed on.
+        unsafe { self.inner().create_blob(blob, backing) }
+    }
+
+    fn map_blob(&mut self, resource: u32) -> RendererResult<BlobMap> {
+        self.inner().map_blob(resource)
+    }
+
+    fn unmap_blob(&mut self, resource: u32) {
+        self.inner().unmap_blob(resource)
+    }
+
     fn transfer_to_host(&mut self, transfer: &Transfer) -> RendererResult<()> {
         self.inner().transfer_to_host(transfer)
     }
@@ -862,11 +1117,11 @@ impl Renderer for Virgl {
         self.inner().submit(context, commands)
     }
 
-    fn create_fence(&mut self, fence: u64, context: u32) -> RendererResult<()> {
-        self.inner().create_fence(fence, context)
+    fn create_fence(&mut self, fence: u64, context: u32, timeline: Timeline) -> RendererResult<()> {
+        self.inner().create_fence(fence, context, timeline)
     }
 
-    fn poll(&mut self) -> Vec<u64> {
+    fn poll(&mut self) -> Vec<(Timeline, u64)> {
         self.inner().poll()
     }
 
@@ -892,8 +1147,9 @@ impl Renderer for Virgl {
 /// The renderer's work, which `Virgl` passes on.
 impl Inner {
     fn capsets(&self) -> Vec<Capset> {
-        [CAPSET_VIRGL, CAPSET_VIRGL2]
+        [CAPSET_VIRGL, CAPSET_VIRGL2, CAPSET_VENUS]
             .iter()
+            .filter(|&&id| id != CAPSET_VENUS || self.blobs.is_some())
             .filter_map(|&id| {
                 let (mut max_version, mut max_size) = (0, 0);
                 // SAFETY: two out-parameters.
@@ -910,6 +1166,11 @@ impl Inner {
     }
 
     fn fill_capset(&mut self, id: u32, version: u32, out: &mut [u8]) {
+        // Filling a virgl set asks OpenGL. A lost GPU's sets stay empty, and
+        // the guest has no OpenGL to try.
+        if lost() && id != CAPSET_VENUS {
+            return;
+        }
         let (mut max_version, mut max_size) = (0, 0);
         // SAFETY: two out-parameters.
         unsafe { (self.virgl.virgl_renderer_get_cap_set)(id, &mut max_version, &mut max_size) };
@@ -921,6 +1182,9 @@ impl Inner {
     }
 
     fn create_context(&mut self, context: u32, name: &[u8]) -> RendererResult<()> {
+        if lost() {
+            return Err(GPU_LOST.into());
+        }
         // virglrenderer makes the new context's GL context current to set it
         // up, yet goes on believing the one before is current: the next
         // command for the earlier context would then run in the new GL
@@ -936,15 +1200,73 @@ impl Inner {
             )
         };
         self.gl.restore(previous);
-        status("context_create", code)
+        status("context_create", code)?;
+        self.contexts.insert(context, CAPSET_VIRGL);
+        Ok(())
+    }
+
+    fn create_context_of(&mut self, context: u32, capset: u32, name: &[u8]) -> RendererResult<()> {
+        let blobs = self.blobs.as_ref().ok_or("no contexts by capability set")?;
+        // Venus has devices of its own; the virgl capability sets need GL.
+        if lost() && capset != CAPSET_VENUS {
+            return Err(GPU_LOST.into());
+        }
+        // As for create_context: what was current goes back.
+        let previous = self.gl.current();
+        // SAFETY: a name of that many bytes.
+        let code = unsafe {
+            (blobs.virgl_renderer_context_create_with_flags)(
+                context,
+                capset & VIRGL_RENDERER_CONTEXT_FLAG_CAPSET_ID_MASK,
+                name.len() as u32,
+                name.as_ptr().cast(),
+            )
+        };
+        self.gl.restore(previous);
+        status("context_create_with_flags", code)?;
+        self.contexts
+            .insert(context, capset & VIRGL_RENDERER_CONTEXT_FLAG_CAPSET_ID_MASK);
+        Ok(())
     }
 
     fn destroy_context(&mut self, context: u32) {
+        // virglrenderer frees a context's pending fences without retiring
+        // them (proxy_context_destroy), so they are done now: else the guest
+        // waits for them forever, holding what they used, and the device
+        // keeps polling.
+        let rings: Vec<u8> = self
+            .ring_fences
+            .keys()
+            .filter(|&&(c, _)| c == context)
+            .map(|&(_, ring)| ring)
+            .collect();
+        for ring in rings {
+            if let Some(last) = self
+                .ring_fences
+                .remove(&(context, ring))
+                .and_then(|q| q.back().copied())
+            {
+                self.dropped_rings
+                    .push((Timeline::Ring { context, ring }, last));
+            }
+        }
+        // Destroying a virgl context deletes its GL objects: on a lost GPU it
+        // stays, and so does its id.
+        if self.gl_lost(context) {
+            return;
+        }
+        self.contexts.remove(&context);
         // SAFETY: virglrenderer checks the id.
         unsafe { (self.virgl.virgl_renderer_context_destroy)(context) };
     }
 
     fn attach_resource(&mut self, context: u32, resource: u32) {
+        if !self.venus_context(context) {
+            if lost() {
+                return;
+            }
+            self.gl_resources.insert(resource);
+        }
         // SAFETY: virglrenderer checks both ids.
         unsafe {
             (self.virgl.virgl_renderer_ctx_attach_resource)(context as c_int, resource as c_int)
@@ -952,6 +1274,10 @@ impl Inner {
     }
 
     fn detach_resource(&mut self, context: u32, resource: u32) {
+        // A virgl context may let go of the resource's last GL object.
+        if self.gl_lost(context) {
+            return;
+        }
         // SAFETY: as above.
         unsafe {
             (self.virgl.virgl_renderer_ctx_detach_resource)(context as c_int, resource as c_int)
@@ -959,6 +1285,9 @@ impl Inner {
     }
 
     fn create_resource(&mut self, r: &Resource3d) -> RendererResult<()> {
+        if lost() {
+            return Err(GPU_LOST.into());
+        }
         let mut args = VirglResourceArgs {
             handle: r.id,
             target: r.target,
@@ -975,11 +1304,19 @@ impl Inner {
         // SAFETY: valid arguments and no backing yet.
         let code =
             unsafe { (self.virgl.virgl_renderer_resource_create)(&mut args, ptr::null_mut(), 0) };
-        status("resource_create", code)
+        status("resource_create", code)?;
+        self.gl_resources.insert(r.id);
+        Ok(())
     }
 
     fn destroy_resource(&mut self, resource: u32) {
         self.detach(resource);
+        // Freeing it deletes its GL objects: on a lost GPU it stays, and so
+        // does its id. Any other resource has none, in any context.
+        if lost() && self.gl_resources.contains(&resource) {
+            return;
+        }
+        self.gl_resources.remove(&resource);
         // SAFETY: virglrenderer checks the id.
         unsafe { (self.virgl.virgl_renderer_resource_unref)(resource) };
     }
@@ -1015,7 +1352,92 @@ impl Inner {
         self.detach(resource);
     }
 
+    unsafe fn create_blob(&mut self, blob: &Blob, backing: Vec<HostSlice>) -> RendererResult<()> {
+        // Host memory comes from the blob's context, which for virgl is GL.
+        let gl = blob.mem != BLOB_MEM_GUEST && !self.venus_context(blob.context);
+        if gl && lost() {
+            return Err(GPU_LOST.into());
+        }
+        let blobs = self.blobs.as_ref().ok_or("no blob resources")?;
+        let iov: Box<[libc::iovec]> = backing
+            .iter()
+            .map(|s| libc::iovec {
+                iov_base: s.ptr.cast(),
+                iov_len: s.len,
+            })
+            .collect();
+        let args = BlobArgs {
+            res_handle: blob.id,
+            ctx_id: blob.context,
+            blob_mem: blob.mem,
+            blob_flags: blob.flags,
+            blob_id: blob.blob_id,
+            size: blob.size,
+            iovecs: if iov.is_empty() {
+                ptr::null()
+            } else {
+                iov.as_ptr()
+            },
+            num_iovs: iov.len() as u32,
+        };
+        // SAFETY: valid arguments; the caller keeps the slices valid until the
+        // resource goes, and the iovec array is kept in `backings` until then.
+        let code = unsafe { (blobs.virgl_renderer_resource_create_blob)(&args) };
+        status("resource_create_blob", code)?;
+        if !iov.is_empty() {
+            self.backings.insert(blob.id, iov);
+        }
+        if gl {
+            self.gl_resources.insert(blob.id);
+        }
+        Ok(())
+    }
+
+    fn map_blob(&mut self, resource: u32) -> RendererResult<BlobMap> {
+        // A GL buffer is mapped with OpenGL.
+        if lost() && self.gl_resources.contains(&resource) {
+            return Err(GPU_LOST.into());
+        }
+        let blobs = self.blobs.as_ref().ok_or("no blob resources")?;
+        let (mut map, mut len) = (ptr::null_mut(), 0u64);
+        // SAFETY: two out-parameters.
+        let code = unsafe { (blobs.virgl_renderer_resource_map)(resource, &mut map, &mut len) };
+        status("resource_map", code)?;
+        if map.is_null() || len == 0 {
+            // SAFETY: undoing the map just made.
+            unsafe { (blobs.virgl_renderer_resource_unmap)(resource) };
+            return Err(format!("resource {resource} mapped to nothing"));
+        }
+        let mut info = 0u32;
+        // SAFETY: an out-parameter.
+        let code = unsafe { (blobs.virgl_renderer_resource_get_map_info)(resource, &mut info) };
+        let caching = if code == 0 {
+            info & VIRGL_RENDERER_MAP_CACHE_MASK
+        } else {
+            MAP_CACHE_CACHED
+        };
+        Ok(BlobMap {
+            ptr: map.cast(),
+            len,
+            caching,
+        })
+    }
+
+    fn unmap_blob(&mut self, resource: u32) {
+        // As for map_blob: a lost GPU's GL buffer stays mapped.
+        if lost() && self.gl_resources.contains(&resource) {
+            return;
+        }
+        if let Some(blobs) = &self.blobs {
+            // SAFETY: virglrenderer checks the id.
+            unsafe { (blobs.virgl_renderer_resource_unmap)(resource) };
+        }
+    }
+
     fn transfer_to_host(&mut self, t: &Transfer) -> RendererResult<()> {
+        if lost() {
+            return Err(GPU_LOST.into());
+        }
         let mut region = t.region;
         // SAFETY: no iovec: the resource's attached backing is used.
         let code = unsafe {
@@ -1035,6 +1457,9 @@ impl Inner {
     }
 
     fn transfer_from_host(&mut self, t: &Transfer) -> RendererResult<()> {
+        if lost() {
+            return Err(GPU_LOST.into());
+        }
         let mut region = t.region;
         // SAFETY: as above.
         let code = unsafe {
@@ -1054,6 +1479,9 @@ impl Inner {
     }
 
     fn submit(&mut self, context: u32, commands: &mut [u32]) -> RendererResult<()> {
+        if self.gl_lost(context) {
+            return Err(GPU_LOST.into());
+        }
         // SAFETY: a 4-byte-aligned buffer of that many words.
         let code = unsafe {
             (self.virgl.virgl_renderer_submit_cmd)(
@@ -1065,7 +1493,29 @@ impl Inner {
         status("submit_cmd", code)
     }
 
-    fn create_fence(&mut self, fence: u64, context: u32) -> RendererResult<()> {
+    fn create_fence(&mut self, fence: u64, context: u32, timeline: Timeline) -> RendererResult<()> {
+        if let Timeline::Ring { context, ring } = timeline {
+            let blobs = self.blobs.as_ref().ok_or("no fences on rings")?;
+            // A virgl context fences with OpenGL. On a lost GPU its fences
+            // retire at the next poll.
+            if !self.gl_lost(context) {
+                // SAFETY: a plain call.
+                let code = unsafe {
+                    (blobs.virgl_renderer_context_create_fence)(context, 0, ring as u32, fence)
+                };
+                status("context_create_fence", code)?;
+            }
+            self.ring_fences
+                .entry((context, ring))
+                .or_default()
+                .push_back(fence);
+            return Ok(());
+        }
+        // Nothing will run on a lost GPU: the fence retires at the next poll.
+        if lost() {
+            self.fences.push_back(fence);
+            return Ok(());
+        }
         // virglrenderer's fences are 32 bits; poll matches them back up.
         // SAFETY: a plain call.
         let code =
@@ -1075,21 +1525,75 @@ impl Inner {
         Ok(())
     }
 
-    fn poll(&mut self) -> Vec<u64> {
-        // SAFETY: a plain call; it may call write_fence.
-        unsafe { (self.virgl.virgl_renderer_poll)() };
+    fn poll(&mut self) -> Vec<(Timeline, u64)> {
+        let mut done = std::mem::take(&mut self.dropped_rings);
+        if lost() {
+            // Every fence on the device's timeline is done: nothing more will
+            // run, and the guest must not wait for it.
+            done.extend(self.fences.drain(..).map(|f| (Timeline::Device, f)));
+        } else {
+            // SAFETY: a plain call; it may call write_fence.
+            unsafe { (self.virgl.virgl_renderer_poll)() };
+        }
+        if lost() {
+            // Nothing more runs in a virgl context: each ring's fences are
+            // done, and the last retires the ones before it.
+            let rings: Vec<(u32, u8)> = self
+                .ring_fences
+                .keys()
+                .filter(|&&(c, _)| !self.venus_context(c))
+                .copied()
+                .collect();
+            for (context, ring) in rings {
+                let queue = self.ring_fences.remove(&(context, ring));
+                if let Some(last) = queue.and_then(|q| q.back().copied()) {
+                    done.push((Timeline::Ring { context, ring }, last));
+                }
+            }
+        }
+        if let Some(blobs) = &self.blobs {
+            let mut contexts: Vec<u32> = self.ring_fences.keys().map(|&(c, _)| c).collect();
+            contexts.sort_unstable();
+            contexts.dedup();
+            for context in contexts {
+                // SAFETY: a plain call; it may call write_context_fence.
+                unsafe { (blobs.virgl_renderer_context_poll)(context) };
+            }
+        }
         let retired = std::mem::take(&mut *self.gl.retired.borrow_mut());
-        let mut done = Vec::new();
         for low in retired {
             // In order: everything up to the one retired.
             if !self.fences.iter().any(|&f| f as u32 == low) {
                 continue;
             }
             while let Some(f) = self.fences.pop_front() {
-                done.push(f);
+                done.push((Timeline::Device, f));
                 if f as u32 == low {
                     break;
                 }
+            }
+        }
+        let rings = std::mem::take(&mut *self.gl.retired_rings.borrow_mut());
+        for (context, ring, fence) in rings {
+            let Ok(ring) = u8::try_from(ring) else {
+                continue;
+            };
+            let key = (context, ring);
+            let Some(queue) = self.ring_fences.get_mut(&key) else {
+                continue;
+            };
+            if !queue.contains(&fence) {
+                continue;
+            }
+            while let Some(f) = queue.pop_front() {
+                if f == fence {
+                    break;
+                }
+            }
+            // The device retires the earlier ones with it.
+            done.push((Timeline::Ring { context, ring }, fence));
+            if queue.is_empty() {
+                self.ring_fences.remove(&key);
             }
         }
         done
@@ -1102,6 +1606,9 @@ impl Inner {
         out: &mut [u8],
         stride: u32,
     ) -> RendererResult<()> {
+        if lost() {
+            return Err(GPU_LOST.into());
+        }
         let mut info = ResourceInfo::default();
         // SAFETY: an out-parameter of the right type.
         let code =
@@ -1166,6 +1673,9 @@ impl Inner {
     }
 
     fn cursor_image(&mut self, resource: u32) -> Option<(u32, u32, Vec<u8>)> {
+        if lost() {
+            return None;
+        }
         let (mut width, mut height) = (0, 0);
         // Reading the cursor back leaves another context current than the one
         // virglrenderer believes is, and its next command then runs in the
@@ -1194,8 +1704,242 @@ impl Inner {
             self.detach(resource);
         }
         self.fences.clear();
+        self.ring_fences.clear();
+        self.dropped_rings.clear();
         self.gl.retired.borrow_mut().clear();
+        self.gl.retired_rings.borrow_mut().clear();
+        // Resetting makes virglrenderer's host context again, which a lost
+        // GPU cannot: it would be left NULL, and the next reset crash. So
+        // the GPU is checked first, and a lost one is not reset. Its Venus
+        // contexts go one by one; the virgl ones stay (see destroy_context).
+        if !self.alive() {
+            let venus: Vec<u32> = self
+                .contexts
+                .keys()
+                .copied()
+                .filter(|&c| self.venus_context(c))
+                .collect();
+            for context in venus {
+                self.destroy_context(context);
+            }
+            return;
+        }
         // SAFETY: a plain call.
         unsafe { (self.virgl.virgl_renderer_reset)() };
+        self.contexts.clear();
+        self.gl_resources.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Against a real virglrenderer with Venus and a Vulkan driver, which
+    /// CRATE_VIRGLRENDERER and CRATE_EGL name (and DYLD_LIBRARY_PATH finds
+    /// MoltenVK for): `cargo test -p crate-host -- --ignored venus`.
+    #[test]
+    #[ignore]
+    fn venus_starts_with_its_capability_set_contexts_and_ring_fences() {
+        let mut r = Virgl::new(true).expect("virglrenderer");
+        eprintln!("{}", r.description());
+        let capsets = r.capsets();
+        eprintln!("{capsets:?}");
+        let venus = capsets
+            .iter()
+            .find(|c| c.id == CAPSET_VENUS)
+            .expect("a Venus capability set");
+        let mut caps = vec![0u8; venus.max_size as usize];
+        r.fill_capset(CAPSET_VENUS, venus.max_version, &mut caps);
+        assert!(caps.iter().any(|&b| b != 0), "filled");
+        r.create_context_of(1, CAPSET_VENUS, b"smoke")
+            .expect("a Venus context");
+        assert!(r.create_context_of(2, 99, b"no").is_err());
+        let ring = Timeline::Ring {
+            context: 1,
+            ring: 0,
+        };
+        r.create_fence(7, 1, ring).expect("a ring fence");
+        r.create_fence(8, 1, ring).expect("another");
+        let start = std::time::Instant::now();
+        let mut retired = Vec::new();
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            retired.extend(r.poll());
+            if retired.contains(&(ring, 8)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        eprintln!("retired {retired:?}");
+        assert!(retired.contains(&(ring, 8)), "the later fence retires");
+        r.destroy_context(1);
+        r.reset();
+    }
+
+    /// A lost GPU (ANGLE's GL_CHROMIUM_lose_context standing in for a GPU
+    /// timeout) turns OpenGL off for the process without a crash. It needs
+    /// a process to itself, as the loss lasts for the process:
+    /// `cargo test -p crate-host -- --ignored --exact virgl::tests::a_lost_gpu_turns_opengl_off_and_nothing_crashes`.
+    #[test]
+    #[ignore]
+    fn a_destroyed_contexts_pending_ring_fences_are_done() {
+        let mut r = Virgl::new(true).expect("virglrenderer");
+        r.create_context_of(3, CAPSET_VENUS, b"gone")
+            .expect("a Venus context");
+        let ring = Timeline::Ring {
+            context: 3,
+            ring: 0,
+        };
+        r.create_fence(20, 3, ring).expect("a ring fence");
+        r.create_fence(21, 3, ring).expect("another");
+        // virglrenderer frees them without retiring them.
+        r.destroy_context(3);
+        let retired = r.poll();
+        assert!(
+            retired.contains(&(ring, 21)),
+            "the last is done: {retired:?}"
+        );
+        r.reset();
+    }
+
+    #[test]
+    #[ignore]
+    fn a_machine_without_venus_leaves_it_to_the_next() {
+        let first = Virgl::new(false).expect("virglrenderer");
+        assert!(
+            first.capsets().iter().all(|c| c.id != CAPSET_VENUS),
+            "hidden from a machine without it"
+        );
+        drop(first);
+        let next = Virgl::new(true).expect("virglrenderer");
+        assert!(
+            next.capsets().iter().any(|c| c.id == CAPSET_VENUS),
+            "the next machine has it"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn a_lost_gpu_turns_opengl_off_and_nothing_crashes() {
+        let mut r = Virgl::new(true).expect("virglrenderer");
+        let venus = r.capsets().iter().any(|c| c.id == CAPSET_VENUS);
+        // Before the loss: a virgl context with a texture and a ring fence,
+        // and a resource in guest memory, in a Venus context too.
+        r.create_context(1, b"before").expect("a GL context");
+        let texture = Resource3d {
+            id: 10,
+            target: 2,    // PIPE_TEXTURE_2D
+            format: 1,    // B8G8R8A8_UNORM
+            bind: 1 << 1, // a render target
+            width: 16,
+            height: 16,
+            depth: 1,
+            array_size: 1,
+            last_level: 0,
+            nr_samples: 0,
+            flags: 0,
+        };
+        r.create_resource(&texture).expect("a texture");
+        r.attach_resource(1, 10);
+        let mut memory = vec![0u8; 4096];
+        let guest = Blob {
+            id: 11,
+            context: 0,
+            mem: BLOB_MEM_GUEST,
+            flags: 0,
+            blob_id: 0,
+            size: 4096,
+        };
+        let backing = vec![HostSlice {
+            ptr: memory.as_mut_ptr(),
+            len: memory.len(),
+        }];
+        // SAFETY: `memory` outlives the resource.
+        unsafe { r.create_blob(&guest, backing) }.expect("a blob in guest memory");
+        let ring = Timeline::Ring {
+            context: 1,
+            ring: 0,
+        };
+        r.create_fence(5, 1, ring).expect("a ring fence");
+        if venus {
+            r.create_context_of(2, CAPSET_VENUS, b"venus")
+                .expect("a Venus context");
+            r.attach_resource(2, 11);
+        }
+        {
+            let gl = &r.inner().gl;
+            let lose = gl
+                .egl
+                .proc("glLoseContextCHROMIUM")
+                .expect("GL_CHROMIUM_lose_context");
+            type Lose = unsafe extern "C" fn(u32, u32);
+            const GL_GUILTY_CONTEXT_RESET: u32 = 0x8253;
+            // ANGLE's stand-in lasts only while the context stays current
+            // (a real loss fails every eglMakeCurrent too), so the primary
+            // stays current for the reset to find it lost.
+            assert!(gl.make_current(gl.primary));
+            // SAFETY: the function of that name, with the primary current.
+            unsafe {
+                std::mem::transmute::<*mut c_void, Lose>(lose)(
+                    GL_GUILTY_CONTEXT_RESET,
+                    GL_GUILTY_CONTEXT_RESET,
+                )
+            };
+        }
+        assert!(!lost(), "not noticed until the GPU is next used");
+        assert!(!r.inner().alive());
+        assert!(lost());
+        // A real loss fails every switch and leaves no EGL context current.
+        // libepoxy then sends any GL function new to it to the system's
+        // OpenGL, which crashes. From here on, so would this.
+        assert!(r.inner().gl.make_current(ptr::null_mut()));
+
+        assert!(r.create_context(3, b"after").is_err(), "no new GL context");
+        assert!(r.create_context_of(4, CAPSET_VIRGL2, b"after").is_err());
+        assert!(
+            r.create_resource(&Resource3d { id: 12, ..texture })
+                .is_err()
+        );
+        assert!(r.submit(1, &mut [0; 2]).is_err(), "nothing runs in virgl");
+        assert!(r.map_blob(10).is_err());
+        let mut out = [0u8; 4];
+        assert!(r.read(10, Rect::new(0, 0, 1, 1), &mut out, 4).is_err());
+        assert!(r.cursor_image(10).is_none());
+        let mut caps = vec![0u8; 1 << 16];
+        r.fill_capset(CAPSET_VIRGL2, 2, &mut caps);
+        assert!(caps.iter().all(|&b| b == 0), "no OpenGL to offer");
+        // The fences of the device and of virgl rings retire at the next
+        // poll, in order.
+        r.create_fence(6, 1, ring).expect("a ring fence");
+        r.create_fence(7, 0, Timeline::Device).expect("a fence");
+        r.create_fence(8, 0, Timeline::Device).expect("a fence");
+        let retired = r.poll();
+        assert_eq!(
+            retired,
+            [(Timeline::Device, 7), (Timeline::Device, 8), (ring, 6)]
+        );
+        // What OpenGL holds stays, and so do its ids; the rest goes.
+        r.attach_resource(1, 11);
+        r.detach_resource(1, 10);
+        r.destroy_resource(10);
+        r.destroy_resource(11);
+        r.destroy_context(1);
+        assert!(r.inner().gl_resources.contains(&10));
+        if venus {
+            assert!(
+                r.create_context_of(1, CAPSET_VENUS, b"venus").is_err(),
+                "a virgl context's id stays taken"
+            );
+            r.create_context_of(4, CAPSET_VENUS, b"venus")
+                .expect("Venus goes on");
+        }
+        // A guest's reset would crash virglrenderer now; it is not made, and
+        // the Venus contexts go one by one.
+        r.reset();
+        let contexts: Vec<u32> = r.inner().contexts.keys().copied().collect();
+        assert_eq!(contexts, [1]);
+        drop(r);
+        drop(memory);
+        assert!(Virgl::new(true).is_err(), "the next machine gets 2D");
     }
 }

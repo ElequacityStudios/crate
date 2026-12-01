@@ -154,10 +154,36 @@ impl CpuBackend for Hvf {
                 "{count} CPUs; this host allows {max}"
             )));
         }
-        // SAFETY: a NULL configuration asks for the default one.
-        let ret = unsafe { hv_vm_create(std::ptr::null_mut()) };
+        // A window's mappings start on any 4 KiB page the guest chose, which
+        // needs the 4 KiB IPA granule (macOS 26); otherwise the default.
+        let granule = if board.memory.windows().is_empty() {
+            None
+        } else {
+            granule_4k()
+        };
+        let config = granule.map_or(std::ptr::null_mut(), |g| g.config);
+        // SAFETY: a configuration from hv_vm_config_create, or NULL for the
+        // default one.
+        let ret = unsafe { hv_vm_create(config) };
+        if let Some(g) = granule {
+            // SAFETY: the configuration made above, which the VM has copied.
+            unsafe { (g.release)(g.config) };
+        }
         check(ret, "creating the VM")?;
-        let result = run_vm(board, count);
+        let page = if granule.is_some() { 0x1000 } else { 0x4000 };
+        let windows = Arc::new(HvfWindows {
+            page,
+            mapped: Mutex::new(Default::default()),
+        });
+        let result = board
+            .memory
+            .windows()
+            .iter()
+            .try_for_each(|w| w.attach(windows.clone()))
+            .and_then(|()| run_vm(board, count));
+        for window in board.memory.windows() {
+            window.detach();
+        }
         for region in board.memory.regions() {
             // SAFETY: unmapping what run_vm mapped; harmless if it did not.
             unsafe { hv_vm_unmap(region.guest_base(), region.size() as usize) };
@@ -165,6 +191,97 @@ impl CpuBackend for Hvf {
         // SAFETY: every vCPU was destroyed by its thread before run_vm returned.
         unsafe { hv_vm_destroy() };
         result
+    }
+}
+
+/// A VM configuration with the 4 KiB IPA granule, and how to release it.
+#[derive(Clone, Copy)]
+struct Granule {
+    config: *mut std::ffi::c_void,
+    release: unsafe extern "C" fn(*mut std::ffi::c_void),
+}
+
+/// The 4 KiB IPA granule, where the framework has it (macOS 26 on).
+fn granule_4k() -> Option<Granule> {
+    type Create = unsafe extern "C" fn() -> *mut std::ffi::c_void;
+    type SetGranule = unsafe extern "C" fn(*mut std::ffi::c_void, u32) -> HvReturn;
+    type Release = unsafe extern "C" fn(*mut std::ffi::c_void);
+    let find = |name: &std::ffi::CStr| {
+        // SAFETY: dlsym on the process's own images with a valid name.
+        let f = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        (!f.is_null()).then_some(f)
+    };
+    let create = find(c"hv_vm_config_create")?;
+    let set = find(c"hv_vm_config_set_ipa_granule")?;
+    let release = find(c"os_release")?;
+    // SAFETY: the framework's functions of those names and signatures.
+    let (create, set, release) = unsafe {
+        (
+            std::mem::transmute::<*mut std::ffi::c_void, Create>(create),
+            std::mem::transmute::<*mut std::ffi::c_void, SetGranule>(set),
+            std::mem::transmute::<*mut std::ffi::c_void, Release>(release),
+        )
+    };
+    // SAFETY: no preconditions.
+    let config = unsafe { create() };
+    if config.is_null() {
+        return None;
+    }
+    // HV_IPA_GRANULE_4KB is 0.
+    // SAFETY: a configuration just made.
+    if unsafe { set(config, 0) } != HV_SUCCESS {
+        // SAFETY: as above.
+        unsafe { release(config) };
+        warn!("hvf: no 4 KiB IPA granule; window mappings need 16 KiB pages");
+        return None;
+    }
+    Some(Granule { config, release })
+}
+
+/// A window's mappings as the VM's own: each is a hypervisor mapping, which
+/// the framework drops from every vCPU before `hv_vm_unmap` returns. Whole
+/// pages only: a mapping that ends inside a page is refused, since its tail
+/// would be missing, and a pair or vector access there stops the VM.
+struct HvfWindows {
+    page: u64,
+    /// What each mapping got, by guest address.
+    mapped: Mutex<std::collections::HashMap<u64, usize>>,
+}
+
+impl crate_core::window::WindowBackend for HvfWindows {
+    fn map(&self, gpa: u64, host: *mut u8, len: u64) -> Result<()> {
+        let size = len as usize;
+        if gpa % self.page != 0 || host as u64 % self.page != 0 || len % self.page != 0 || len == 0
+        {
+            return Err(Error::InvalidArgument(format!(
+                "{len:#x} bytes at {host:?} to {gpa:#x}: hvf maps {:#x}-byte pages",
+                self.page
+            )));
+        }
+        // SAFETY: the window's caller keeps the memory valid until its
+        // unmapping has settled, which here is once hv_vm_unmap returns.
+        let ret = unsafe { hv_vm_map(host.cast(), gpa, size, HV_MEMORY_READ | HV_MEMORY_WRITE) };
+        check(ret, &format!("mapping {size:#x} bytes at {gpa:#x}"))?;
+        self.mapped.lock().unwrap().insert(gpa, size);
+        Ok(())
+    }
+
+    fn unmap(&self, gpa: u64, _len: u64) {
+        if let Some(size) = self.mapped.lock().unwrap().remove(&gpa) {
+            // SAFETY: a mapping made by `map`.
+            let ret = unsafe { hv_vm_unmap(gpa, size) };
+            if ret != HV_SUCCESS {
+                warn!("hvf: unmapping {gpa:#x}: {}", describe(ret));
+            }
+        }
+    }
+
+    fn fence(&self) -> u64 {
+        0
+    }
+
+    fn settled(&self, _ticket: u64) -> bool {
+        true
     }
 }
 

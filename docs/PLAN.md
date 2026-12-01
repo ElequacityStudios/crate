@@ -169,6 +169,8 @@ measured or estimated on a Mac.
     before any PCIe.
   - macOS, later.
 - **PCIe** as a second virtio transport, which both of those need.
+- **Venus**, Vulkan in the guest on the host's GPU, beside virgl. Planned in
+  [VENUS.md](VENUS.md), with the tests that say when it is done.
 
 ### Speed
 

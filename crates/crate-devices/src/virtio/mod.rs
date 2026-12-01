@@ -116,6 +116,12 @@ pub trait VirtioDevice: Send {
     fn notify(&mut self, index: u16);
     /// The driver reset the device: forget the queues.
     fn reset(&mut self);
+    /// Shared memory region `id`'s guest physical base and length (VIRTIO
+    /// 1.3, 2.10), if the device has one.
+    fn shared_memory(&self, id: u8) -> Option<(u64, u64)> {
+        let _ = id;
+        None
+    }
 }
 
 /// Copies `src`, a little-endian configuration structure, into `data` from

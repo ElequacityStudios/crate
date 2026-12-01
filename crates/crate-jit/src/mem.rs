@@ -419,7 +419,7 @@ impl Cpu {
             self.gather(addr, &mut buf[..n as usize], el, regs)?;
             return Ok(u64::from_le_bytes(buf));
         }
-        if let Ok(ptr) = self.mem.host_range(t.pa, n) {
+        if let Ok(ptr) = self.mem.cpu_range(t.pa, n) {
             // A page it may also write serves its stores from now on too.
             let kind = if t.writable {
                 TlbKind::Store
@@ -449,7 +449,7 @@ impl Cpu {
             self.counters.slow_cross += 1;
             return self.scatter(addr, &value.to_le_bytes()[..n as usize], el, regs);
         }
-        if let Ok(ptr) = self.mem.host_range(t.pa, n) {
+        if let Ok(ptr) = self.mem.cpu_range(t.pa, n) {
             self.tlb_fill(el, TlbKind::Store, addr, &t);
             // SAFETY: as in `load`.
             unsafe { write_host(ptr, n, value) };
@@ -504,7 +504,10 @@ impl Cpu {
             let t = mmu::translate_cached(&self.mem, regs, el, va, Access::Read, &mut self.walk)?;
             let page = 1u64 << TLB_SHIFT;
             let chunk = ((page - (va & (page - 1))) as usize).min(buf.len() - done);
-            if self.mem.read(t.pa, &mut buf[done..done + chunk]).is_err() {
+            if let Ok(src) = self.mem.cpu_range(t.pa, chunk as u64) {
+                // SAFETY: cpu_range checked the span.
+                unsafe { std::ptr::copy_nonoverlapping(src, buf[done..].as_mut_ptr(), chunk) };
+            } else {
                 for k in 0..chunk {
                     buf[done + k] = self.read_device(t.pa + k as u64, 1, false)? as u8;
                 }
@@ -538,7 +541,10 @@ impl Cpu {
             let va = addr.wrapping_add(done as u64);
             let t = mmu::translate_cached(&self.mem, regs, el, va, Access::Write, &mut self.walk)?;
             let chunk = ((page - (va & (page - 1))) as usize).min(bytes.len() - done);
-            if self.mem.write(t.pa, &bytes[done..done + chunk]).is_err() {
+            if let Ok(dst) = self.mem.cpu_range(t.pa, chunk as u64) {
+                // SAFETY: cpu_range checked the span.
+                unsafe { std::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), dst, chunk) };
+            } else {
                 for k in 0..chunk {
                     self.write_device(t.pa + k as u64, 1, bytes[done + k] as u64)?;
                 }
@@ -674,7 +680,7 @@ impl Cpu {
         let acc = if write { Access::Write } else { Access::Read };
         let t = mmu::translate_cached(&self.mem, regs, el, addr, acc, &mut self.walk)?;
         let n = m.total as u64;
-        let ram = self.mem.host_range(t.pa, n).ok();
+        let ram = self.mem.cpu_range(t.pa, n).ok();
         if ram.is_some() {
             let kind = if write { TlbKind::Store } else { TlbKind::Load };
             self.tlb_fill(el, kind, addr, &t);
@@ -854,7 +860,9 @@ impl Cpu {
         }
         self.state.exception_far = va;
         let t = mmu::translate_cached(&self.mem, &regs, el, va, Access::Write, &mut self.walk)?;
-        if self.mem.fill(t.pa, 64, 0).is_ok() {
+        if let Ok(dst) = self.mem.cpu_range(t.pa, 64) {
+            // SAFETY: cpu_range checked the span.
+            unsafe { std::ptr::write_bytes(dst, 0, 64) };
             self.tlb_fill(el, TlbKind::Store, va, &t);
             return Ok(());
         }
@@ -893,7 +901,7 @@ impl Cpu {
         };
         for piece in (0..=page).step_by(1 << TLB_SHIFT) {
             let (piece_va, piece_pa) = ((va & !page) + piece, (t.pa & !page) + piece);
-            let Ok(host) = self.mem.host_range(piece_pa, 1 << TLB_SHIFT) else {
+            let Ok(host) = self.mem.cpu_range(piece_pa, 1 << TLB_SHIFT) else {
                 return;
             };
             let delta = (host as u64).wrapping_sub(piece_va);

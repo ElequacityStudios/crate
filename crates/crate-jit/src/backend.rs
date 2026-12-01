@@ -11,8 +11,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use crate_core::board::Board;
 use crate_core::memory::GuestMemory;
@@ -2038,6 +2038,57 @@ impl Default for Jit {
     }
 }
 
+/// The machine's windows as the translator shows them: a window page is
+/// looked up when a TLB misses (`GuestMemory::cpu_range`), so a mapping needs
+/// nothing, and an unmapping drops every CPU's TLB.
+struct JitWindows {
+    smp: std::sync::Weak<Smp>,
+    tickets: Mutex<Tickets>,
+}
+
+/// Flushes posted and the CPUs each waits for, as `Smp::post_flush` named
+/// them.
+#[derive(Default)]
+struct Tickets {
+    last: u64,
+    waiting: HashMap<u64, Vec<(usize, u64)>>,
+}
+
+impl crate_core::window::WindowBackend for JitWindows {
+    fn map(&self, _gpa: u64, _host: *mut u8, _len: u64) -> crate_core::Result<()> {
+        Ok(())
+    }
+
+    fn unmap(&self, _gpa: u64, _len: u64) {}
+
+    fn fence(&self) -> u64 {
+        let running = self
+            .smp
+            .upgrade()
+            .map(|s| s.post_flush())
+            .unwrap_or_default();
+        let mut t = self.tickets.lock().unwrap();
+        t.last += 1;
+        let ticket = t.last;
+        if !running.is_empty() {
+            t.waiting.insert(ticket, running);
+        }
+        ticket
+    }
+
+    fn settled(&self, ticket: u64) -> bool {
+        let mut t = self.tickets.lock().unwrap();
+        let Some(running) = t.waiting.get(&ticket) else {
+            return true;
+        };
+        let done = self.smp.upgrade().is_none_or(|s| s.passed(running));
+        if done {
+            t.waiting.remove(&ticket);
+        }
+        done
+    }
+}
+
 impl crate_core::board::CpuBackend for Jit {
     fn name(&self) -> &'static str {
         "jit"
@@ -2062,6 +2113,13 @@ impl crate_core::board::CpuBackend for Jit {
                 }
             });
         }
+        let windows = Arc::new(JitWindows {
+            smp: Arc::downgrade(&smp),
+            tickets: Mutex::new(Tickets::default()),
+        });
+        for window in board.memory.windows() {
+            window.attach(windows.clone())?;
+        }
         let smp_ref: &Smp = &smp;
         MACHINE.store(smp_ref as *const Smp as *mut Smp, Ordering::Release);
         install_dump_handler();
@@ -2075,6 +2133,9 @@ impl crate_core::board::CpuBackend for Jit {
             }
         });
         MACHINE.store(std::ptr::null_mut(), Ordering::Release);
+        for window in board.memory.windows() {
+            window.detach();
+        }
         Ok(board.run.reason().unwrap_or(StopReason::Killed))
     }
 }
@@ -3045,6 +3106,68 @@ mod tests {
         cpu.mem.read(pa_b, &mut b).unwrap();
         assert_eq!(a, [0x11, 0x00, 0xff, 0xee]);
         assert_eq!(b, [0xdd, 0xcc, 0xbb, 0xaa]);
+    }
+
+    #[test]
+    fn window_pages_load_store_and_fill_the_tlb_until_unmapped() {
+        use crate_core::memory::{HeapRam, RamBlock};
+        use crate_core::window::HostWindow;
+        const RAM: u64 = 0x4000_0000;
+        const WINDOW: u64 = 0xe_0000_0000;
+        let block: Arc<dyn RamBlock> = Arc::new(HeapRam::new(0x20_0000).unwrap());
+        let window = HostWindow::new(WINDOW, 0x10_0000).unwrap();
+        let mem =
+            Arc::new(GuestMemory::with_windows(vec![(RAM, block)], vec![window.clone()]).unwrap());
+        let (l0, l1, l2, l3) = (RAM + 0x1000, RAM + 0x2000, RAM + 0x3000, RAM + 0x4000);
+        let va = 0x4_0000u64;
+        let pa = WINDOW + 0x3000;
+        mem.write_u64(l0 + ((va >> 39) & 0x1ff) * 8, l1 | 3)
+            .unwrap();
+        mem.write_u64(l1 + ((va >> 30) & 0x1ff) * 8, l2 | 3)
+            .unwrap();
+        mem.write_u64(l2 + ((va >> 21) & 0x1ff) * 8, l3 | 3)
+            .unwrap();
+        mem.write_u64(l3 + ((va >> 12) & 0x1ff) * 8, pa | 3 | (1 << 10))
+            .unwrap();
+        let mut host = vec![0u64; 512];
+        host[0] = 0x1234_5678;
+        // SAFETY: the vector outlives every access below.
+        unsafe {
+            window
+                .map(0x3000, host.as_mut_ptr().cast(), 0x1000)
+                .unwrap()
+        };
+
+        let mut cpu = Cpu::new(mem);
+        cpu.state.pstate = 0b0101; // EL1h
+        cpu.state.mmu = MmuRegs {
+            sctlr_el1: 1,
+            ttbr0_el1: l0,
+            tcr_el1: 16,
+            ..Default::default()
+        };
+        cpu.state.x[1] = va;
+        // LDR x5, [x1]: the host memory, and the TLB now points there.
+        cpu.memory_access(0xf940_0025, 0).unwrap();
+        assert_eq!(cpu.state.x[5], 0x1234_5678);
+        let i = TlbEntry::index(0, va);
+        assert_eq!(cpu.state.tlb[0].entries[i].tag, va >> 12);
+        let through = cpu.state.tlb[0].entries[i].delta.wrapping_add(va);
+        assert_eq!(through, host.as_ptr() as u64);
+        // STR x7, [x1, #8], and LDAR x6, [x1] (the ordered path).
+        cpu.state.x[7] = 0xfeed;
+        cpu.memory_access(0xf900_0427, 0).unwrap();
+        assert_eq!(host[1], 0xfeed);
+        cpu.memory_access(0xc8df_fc26, 0).unwrap();
+        assert_eq!(cpu.state.x[6], 0x1234_5678);
+
+        // Unmapped: the posted flush empties the TLB, and the page is no
+        // longer memory (with no board, an external abort).
+        assert!(window.unmap(0x3000).unwrap().settled());
+        cpu.flush_all();
+        assert_eq!(cpu.state.tlb[0].entries[i].tag, TLB_INVALID);
+        let fault = cpu.memory_access(0xf940_0025, 0).unwrap_err();
+        assert_eq!(fault.fsc, 0x10);
     }
 
     #[test]

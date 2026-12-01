@@ -507,6 +507,11 @@ pub unsafe extern "C" fn crate_machine_free(machine: *mut Machine) {
         }
         None => {}
     }
+    // A VNC server's threads would otherwise outlive the machine, holding
+    // its address and parts of the machine.
+    for display in &m.displays {
+        display.close();
+    }
     *RUNNING.lock().unwrap() = None;
     drop(m);
     EXISTS.store(false, Ordering::Release);

@@ -22,7 +22,8 @@ Apple's Hypervisor framework and through the translator, on one to four CPUs,
 several times faster than QEMU's TCG. A virtio-gpu with virgl (virglrenderer
 over ANGLE), a keyboard and a tablet run Linux desktops and Chrome with
 hardware compositing, on a Mac and on an iPhone, where the app gets executable
-memory from an attached debugger. **The C API is a draft**: until 1.0 it
+memory from an attached debugger. With Venus, the guest's Vulkan runs on the
+host's GPU too ([docs/VENUS.md](docs/VENUS.md)). **The C API is a draft**: until 1.0 it
 changes incompatibly as needed (see
 [milestone 7](docs/PLAN.md#milestone-7-firming-up-the-api)). See
 [docs/PLAN.md](docs/PLAN.md) for what is done and what is left, and
@@ -106,8 +107,11 @@ SSH forwarded from port 2230:
 The terminal is the guest's serial console; Ctrl-A x stops the machine.
 `crate-run --help` lists the rest.
 
-A screen, keyboard and tablet come with `--display 2d` or `--display virgl`,
-seen through a VNC server (`--vnc vnc.sock`, `--vnc-tcp 127.0.0.1:5905`).
+A screen, keyboard and tablet come with `--display 2d`, `--display virgl` or
+`--display venus`, seen through a VNC server (`--vnc vnc.sock`,
+`--vnc-tcp 127.0.0.1:5905`). venus adds the guest's Vulkan through
+virglrenderer's Venus, on the Vulkan driver virglrenderer finds (Venus falls
+back to virgl if it can't start).
 virgl needs virglrenderer and ANGLE, which crate loads when the machine starts,
 found through dyld's paths. Set them in a script that runs crate-run itself:
 macOS drops `DYLD_*` variables on the way through system binaries such as
