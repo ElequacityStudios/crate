@@ -587,6 +587,9 @@ struct VenusState {
     /// Every fence retires at the next poll.
     auto_retire: bool,
     resets: usize,
+    /// How much of a blob the next map shows, when less than its size: a
+    /// virgl blob's size is the guest's word, its mapping the buffer's.
+    map_len: Option<u64>,
 }
 
 struct VenusFake(Arc<Mutex<VenusState>>);
@@ -660,10 +663,12 @@ impl Renderer for VenusFake {
         if s.mapped.contains(&resource) {
             return Err("mapped twice".into());
         }
+        let shown = s.map_len.unwrap_or(u64::MAX);
         let memory = s.blobs.get_mut(&resource).ok_or("no blob")?;
+        let len = (memory.len() as u64).min(shown);
         let map = BlobMap {
             ptr: memory.as_mut_ptr(),
-            len: memory.len() as u64,
+            len,
             caching: MAP_CACHE_CACHED,
         };
         s.mapped.insert(resource);
@@ -1332,6 +1337,44 @@ fn a_blob_on_the_scanout_shows_its_guest_memory() {
     let mut off = scanout(format::B8G8R8X8, 16, 16);
     off[HEADER + 20..HEADER + 24].copy_from_slice(&0u32.to_le_bytes());
     assert_eq!(v.ask(&off), RESP_OK_NODATA, "resource 0 turns it off");
+}
+
+#[test]
+fn a_blob_scanout_shows_only_its_own_mapping() {
+    let mut v = venus(VENUS);
+    v.context(1, CAPSET_VENUS);
+    // Blob 30 claims two pages and maps one; blob 31 is mapped right after.
+    v.state.lock().unwrap().map_len = Some(0x1000);
+    assert_eq!(
+        v.blob(30, 1, BLOB_MEM_HOST3D, BLOB_FLAG_MAPPABLE, 0x2000),
+        RESP_OK_NODATA
+    );
+    assert_eq!(status(&v.map(30, 0)), RESP_OK_MAP_INFO);
+    v.state.lock().unwrap().map_len = None;
+    assert_eq!(
+        v.blob(31, 1, BLOB_MEM_HOST3D, BLOB_FLAG_MAPPABLE, 0x1000),
+        RESP_OK_NODATA
+    );
+    v.state
+        .lock()
+        .unwrap()
+        .blobs
+        .get_mut(&31)
+        .unwrap()
+        .fill(0xab);
+    assert_eq!(status(&v.map(31, 0x1000)), RESP_OK_MAP_INFO);
+
+    // 2x2 from blob 30's second page: inside what it claims, past its mapping.
+    let mut r = header(CMD_SET_SCANOUT_BLOB, 0, 0);
+    r.extend(words(&[0, 0, 2, 2, 0, 30, 2, 2, format::B8G8R8X8, 0]));
+    r.extend(words(&[16, 0, 0, 0, 0x1000, 0, 0, 0]));
+    assert_eq!(v.ask(&r), RESP_OK_NODATA);
+    v.m.send_ok(CMD_RESOURCE_FLUSH, &[0, 0, 2, 2, 30, 0]);
+    let (_, _, _, pixels) = v.m.frame(1);
+    assert!(
+        pixels.chunks(4).all(|p| p[..3] == [0, 0, 0]),
+        "none of blob 31's memory: {pixels:?}"
+    );
 }
 
 /// A small, repeatable source of noise.

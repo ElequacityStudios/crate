@@ -1336,8 +1336,18 @@ impl Worker {
                 let out = &mut scanout.screen[to..to + row];
                 if !blob.backing.is_empty() {
                     copy_from_backing(&blob.backing, from, out);
-                } else if let (Some((at, _)), Some(window)) = (blob.mapped, window) {
-                    match window.host(window.base() + at + from as u64, row as u64) {
+                } else if let (Some((at, len)), Some(window)) = (blob.mapped, window) {
+                    // Within the blob's own mapping: a guest may claim a
+                    // blob larger than the memory behind it (virgl blobs'
+                    // sizes are the guest's word), and the window shows the
+                    // next mapping right after it.
+                    let inside = (from as u64)
+                        .checked_add(row as u64)
+                        .is_some_and(|end| end <= len);
+                    match window
+                        .host(window.base() + at + from as u64, row as u64)
+                        .filter(|_| inside)
+                    {
                         // SAFETY: the window's mapping, which stays valid
                         // while this thread has not retired its unmapping;
                         // the guest may write it meanwhile, which only
