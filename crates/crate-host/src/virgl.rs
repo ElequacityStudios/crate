@@ -610,6 +610,9 @@ struct Inner {
     fences: VecDeque<u64>,
     /// The same for each context's rings.
     ring_fences: HashMap<(u32, u8), VecDeque<u64>>,
+    /// The last fence of each ring of a context destroyed with fences
+    /// pending, which the next poll counts done (`destroy_context`).
+    dropped_rings: Vec<(Timeline, u64)>,
     /// Each context virglrenderer has, with its capability set.
     contexts: HashMap<u32, u32>,
     /// Resources OpenGL may hold: made by virgl, or attached to a virgl
@@ -793,6 +796,7 @@ impl Inner {
             backings: HashMap::new(),
             fences: VecDeque::new(),
             ring_fences: HashMap::new(),
+            dropped_rings: Vec::new(),
             contexts: HashMap::new(),
             gl_resources: HashSet::new(),
             _libraries: [egl_library, virgl_library],
@@ -970,7 +974,11 @@ pub struct Virgl {
 }
 
 impl Virgl {
-    /// With `venus`, Vulkan as well when virglrenderer has it.
+    /// With `venus`, the guest is offered Vulkan as well when virglrenderer
+    /// has it. virglrenderer itself starts with Venus whenever it can, for
+    /// every machine: it starts once per process, and a machine that has
+    /// Venus off must not leave every later one without it. A machine
+    /// without it only has the capability set hidden (`capsets`).
     pub fn new(venus: bool) -> Result<Self> {
         if lost() {
             return Err(Error::Unsupported(GPU_LOST.into()));
@@ -985,11 +993,11 @@ impl Virgl {
                     return Err(Error::Unsupported(GPU_LOST.into()));
                 }
                 if venus && inner.blobs.is_none() {
-                    warn!("virgl: started without Venus in this process, so it has none now");
+                    warn!("virgl: Venus didn't start in this process, so it has none now");
                 }
                 inner
             }
-            None => Inner::start(venus)?,
+            None => Inner::start(true)?,
         };
         let venus = venus && inner.blobs.is_some();
         Ok(Virgl {
@@ -1222,6 +1230,26 @@ impl Inner {
     }
 
     fn destroy_context(&mut self, context: u32) {
+        // virglrenderer frees a context's pending fences without retiring
+        // them (proxy_context_destroy), so they are done now: else the guest
+        // waits for them forever, holding what they used, and the device
+        // keeps polling.
+        let rings: Vec<u8> = self
+            .ring_fences
+            .keys()
+            .filter(|&&(c, _)| c == context)
+            .map(|&(_, ring)| ring)
+            .collect();
+        for ring in rings {
+            if let Some(last) = self
+                .ring_fences
+                .remove(&(context, ring))
+                .and_then(|q| q.back().copied())
+            {
+                self.dropped_rings
+                    .push((Timeline::Ring { context, ring }, last));
+            }
+        }
         // Destroying a virgl context deletes its GL objects: on a lost GPU it
         // stays, and so does its id.
         if self.gl_lost(context) {
@@ -1498,7 +1526,7 @@ impl Inner {
     }
 
     fn poll(&mut self) -> Vec<(Timeline, u64)> {
-        let mut done = Vec::new();
+        let mut done = std::mem::take(&mut self.dropped_rings);
         if lost() {
             // Every fence on the device's timeline is done: nothing more will
             // run, and the guest must not wait for it.
@@ -1677,6 +1705,7 @@ impl Inner {
         }
         self.fences.clear();
         self.ring_fences.clear();
+        self.dropped_rings.clear();
         self.gl.retired.borrow_mut().clear();
         self.gl.retired_rings.borrow_mut().clear();
         // Resetting makes virglrenderer's host context again, which a lost
@@ -1751,6 +1780,44 @@ mod tests {
     /// timeout) turns OpenGL off for the process without a crash. It needs
     /// a process to itself, as the loss lasts for the process:
     /// `cargo test -p crate-host -- --ignored --exact virgl::tests::a_lost_gpu_turns_opengl_off_and_nothing_crashes`.
+    #[test]
+    #[ignore]
+    fn a_destroyed_contexts_pending_ring_fences_are_done() {
+        let mut r = Virgl::new(true).expect("virglrenderer");
+        r.create_context_of(3, CAPSET_VENUS, b"gone")
+            .expect("a Venus context");
+        let ring = Timeline::Ring {
+            context: 3,
+            ring: 0,
+        };
+        r.create_fence(20, 3, ring).expect("a ring fence");
+        r.create_fence(21, 3, ring).expect("another");
+        // virglrenderer frees them without retiring them.
+        r.destroy_context(3);
+        let retired = r.poll();
+        assert!(
+            retired.contains(&(ring, 21)),
+            "the last is done: {retired:?}"
+        );
+        r.reset();
+    }
+
+    #[test]
+    #[ignore]
+    fn a_machine_without_venus_leaves_it_to_the_next() {
+        let first = Virgl::new(false).expect("virglrenderer");
+        assert!(
+            first.capsets().iter().all(|c| c.id != CAPSET_VENUS),
+            "hidden from a machine without it"
+        );
+        drop(first);
+        let next = Virgl::new(true).expect("virglrenderer");
+        assert!(
+            next.capsets().iter().any(|c| c.id == CAPSET_VENUS),
+            "the next machine has it"
+        );
+    }
+
     #[test]
     #[ignore]
     fn a_lost_gpu_turns_opengl_off_and_nothing_crashes() {
