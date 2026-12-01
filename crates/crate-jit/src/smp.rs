@@ -385,12 +385,14 @@ impl Smp {
     }
 
     /// Every CPU `post_flush` named has left guest code since, so none can
-    /// use a translation from before it.
+    /// use a translation from before it. Not merely because the run has
+    /// stopped: a CPU still finishes the block it is in, and may store
+    /// through a translation of memory about to be unmapped. Each CPU leaves
+    /// before its thread ends, so its generation always moves.
     pub fn passed(&self, running: &[(usize, u64)]) -> bool {
-        self.run.is_stopped()
-            || running
-                .iter()
-                .all(|&(cpu, g)| self.slots[cpu].generation.load(Ordering::Acquire) != g)
+        running
+            .iter()
+            .all(|&(cpu, g)| self.slots[cpu].generation.load(Ordering::Acquire) != g)
     }
 
     pub fn alarm(&self) -> &Alarm {
