@@ -222,9 +222,10 @@ typedef enum crate_gpu {
     CRATE_GPU_VIRGL, /* virtio-gpu with OpenGL ES through virglrenderer; 2D, with a
                         log message, when that cannot start */
     CRATE_GPU_VENUS, /* virgl, and Vulkan through virglrenderer's Venus where it and a
-                        Vulkan driver (MoltenVK) start; virgl alone, with a log
-                        message, where they do not. One display at most, and
-                        RAM up to 55 GiB. A draft: this may change in 0.x. */
+                        Vulkan driver (MoltenVK, or the one VKR_VULKAN_DRIVER
+                        names) start; virgl alone, with a log message, where they
+                        do not. One display at most, and RAM up to 55 GiB. A
+                        draft: this may change in 0.x. */
 } crate_gpu;
 
 /* virgl loads virglrenderer and EGL when the machine is created rather than
@@ -236,9 +237,9 @@ typedef enum crate_gpu {
    ANGLE runs on Vulkan (CRATE_ANGLE_PLATFORM=metal or default to change it),
    which gives the guest OpenGL ES 3.1.
 
-   virglrenderer starts once a process, with Venus or without, as the first
-   machine with 3D asks; a later machine that asks for Venus in a process that
-   started without it gets virgl alone. */
+   virglrenderer starts once a process, with Venus whenever it can, whatever
+   the first machine with 3D asks: a machine with CRATE_GPU_VIRGL only has
+   Venus hidden from its guest, and a later one can still have it. */
 
 typedef struct crate_frame {
     uint32_t width;
