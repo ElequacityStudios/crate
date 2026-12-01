@@ -1,38 +1,43 @@
 # Venus: guest Vulkan on the host's GPU
 
-In progress, split between two sessions (see [Who does what](#who-does-what)).
-All of it stays on local `venus` branches. Nothing is pushed to origin or
-merged to main without the owner's explicit go-ahead.
+## Status (2026-12-01): in crate 0.2.0
 
-## Paused (2026-11-15)
+`--display venus` (`CRATE_GPU_VENUS` in the C API) offers the guest
+virglrenderer's Venus beside virgl: blob resources, context-init capability
+sets, per-context rings and fences, and a host-visible window where blob
+memory shows in the guest's address space. A machine without Venus has its
+capability set hidden; virglrenderer itself starts with Venus whenever it can,
+since it starts once per process. The iOS app runs it on KosmicKrisp, Mesa's
+Vulkan driver for Metal.
 
-The owner paused Venus here. The roadmap of what is left lives in the app's
-`venus` branch, docs/VENUS.md (crate-ios a86945e). This branch ends at this
-commit. Both are local only, and both `main` branches were checked clean of
-Venus. The engine's share of what is left:
+Before the release, independent reviewers each took one dimension of this
+change: correctness and error paths against the VIRTIO spec and Linux's
+driver, and concurrency and memory safety (blob mapping, the window, unmapping
+while CPUs hold translations). Every finding was checked against the code
+first. Fixed:
 
-- **A code review by several reviewers** of this branch's changes against
-  main (28 files, about 4,300 lines added). Each reviewer gets one dimension:
-  - correctness against the VIRTIO 1.3 spec;
-  - concurrency and memory safety: blob mapping, the host window, and
-    unmapping while CPUs still hold translations;
-  - error paths, a lost GPU among them;
-  - the clean-room record.
-  Findings are checked before anything is fixed.
-- **An engine efficiency review.** Measure first, then look at:
+- A machine started without Venus left every later machine in the process
+  without it.
+- An unmapping counted as settled once the run stopped, while a CPU could
+  still be storing to the blob in the block it was finishing.
+- A destroyed context's pending ring fences were never answered, so a Vulkan
+  program killed mid-frame left the guest waiting and the device polling.
+- A blob scanout could read past the blob's own mapping into the next one.
+- hvf mapped only the whole pages of a blob that ends inside a page.
+
+What is left for the engine:
+
+- **An efficiency review.** Measure first, then look at:
   - the GPU thread's fence poll (`FENCE_POLL`, 500 µs, in
-    virtio/gpu/mod.rs);
+    virtio/gpu/mod.rs), which also delays each unmapping's retirement;
   - blob map and unmap cost on hvf and jit;
   - the fixed ~3-4 ms per frame vkmark shows whatever the scene;
   - guest `vn_relax` sleeps against host wakeups.
-- **A CI workflow that builds Venus from the upstream pins**, in the app's
-  repository: it checks out the pinned virglrenderer and MoltenVK commits,
-  applies the patches, builds the libraries, and fails when a patch stops
-  applying. The engine's part would be a job that runs the ignored GPU tests
-  in crates/crate-host/src/virgl.rs against those libraries.
-- Carried over from below: part 4's import of Venus images (an engine device
-  feature only if that design needs one), and zero-copy scanout if a frame
-  cost from the Duo calls for it.
+- **Smaller review findings:** context and resource ids a guest reuses after a
+  lost GPU's reset; requiring an aligned host pointer for each window mapping.
+- **A job that runs the ignored GPU tests** in crates/crate-host/src/virgl.rs
+  against the host libraries the app builds.
+- Zero-copy scanout of a Venus image, if a frame cost on a device calls for it.
 
 ## Goal
 
@@ -231,23 +236,11 @@ blob) belongs here too, and helps OpenGL desktops as well.
   external memory). Nothing comes from other apps' repositories or patches.
 - **Mesa, MoltenVK and ANGLE:** upstream code that is merged, as today. A pull
   request still open upstream is treated like an open merge request above.
-- **Both sessions follow these rules.** Anything found to come from an
+- **Every change follows these rules.** Anything found to come from an
   off-limits source is removed.
 - **Nothing leaves this Mac.** Nothing is pushed to origin, nothing is merged
   to main, and no images are published without the owner's explicit
   go-ahead.
-
-## Who does what
-
-| Work | Session | Where |
-|---|---|---|
-| Part 1, the engine, and this file | The session that wrote the engine ("crate library") | `~/Repos/crate-wt/venus`, crate's local `venus` branch |
-| Part 2: virglrenderer and MoltenVK from pinned main commits, for the Mac harness and the iOS app; iOS memory sharing | The crate-ios session | `~/Repos/crate-ios-wt/venus`, crate-ios's local `venus` branch |
-| Part 3 (local images) and the level 2 baseline (the CTS natively on MoltenVK) | The crate-ios session | Local builds only |
-| Part 4 | Both: the engine's blob scanout and display export; the host libraries' interop | Both branches |
-
-Neither session edits the other's worktree. Status and hand-offs go in
-`venus-status.md` in the sessions' shared notes folder.
 
 ## Tests
 
