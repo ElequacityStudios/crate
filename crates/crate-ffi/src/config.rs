@@ -278,7 +278,10 @@ pub unsafe extern "C" fn crate_config_set_memory(config: *mut Config, bytes: u64
                 );
             }
             if c.ram_region.is_some_and(|ram| ram.size as u64 != bytes) {
-                return fail(Status::InvalidArgument, "the supplied RAM region size must match guest RAM");
+                return fail(
+                    Status::InvalidArgument,
+                    "the supplied RAM region size must match guest RAM",
+                );
             }
             c.memory = bytes;
             Status::Ok
@@ -310,9 +313,15 @@ pub unsafe extern "C" fn crate_config_set_ram_region(
             // All supported targets use pages no larger than this alignment.
             const PAGE_ALIGNMENT: usize = 16 * 1024;
             if (address as usize) % PAGE_ALIGNMENT != 0 || size % PAGE_ALIGNMENT != 0 {
-                return fail(Status::InvalidArgument, "the supplied RAM region is not page-aligned");
+                return fail(
+                    Status::InvalidArgument,
+                    "the supplied RAM region is not page-aligned",
+                );
             }
-            c.ram_region = Some(AppRam { address: address as usize, size });
+            c.ram_region = Some(AppRam {
+                address: address as usize,
+                size,
+            });
             Status::Ok
         })
     }
