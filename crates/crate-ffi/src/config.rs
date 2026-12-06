@@ -78,12 +78,20 @@ pub(crate) struct AppRegion {
     pub size: usize,
 }
 
+/// Guest RAM mapped and owned by the host application.
+#[derive(Clone, Copy)]
+pub(crate) struct AppRam {
+    pub address: usize,
+    pub size: usize,
+}
+
 pub struct Config {
     pub(crate) backend: Backend,
     pub(crate) cpus: usize,
     pub(crate) memory: u64,
     pub(crate) jit_region: Option<AppRegion>,
     pub(crate) jit_size: Option<usize>,
+    pub(crate) ram_region: Option<AppRam>,
     pub(crate) kernel: Option<PathBuf>,
     pub(crate) initrd: Option<PathBuf>,
     pub(crate) cmdline: String,
@@ -177,6 +185,7 @@ pub unsafe extern "C" fn crate_config_new(machine: *const c_char) -> *mut Config
         memory: 1 << 30,
         jit_region: None,
         jit_size: None,
+        ram_region: None,
         kernel: None,
         initrd: None,
         cmdline: String::new(),
@@ -268,7 +277,42 @@ pub unsafe extern "C" fn crate_config_set_memory(config: *mut Config, bytes: u64
                     ),
                 );
             }
+            if c.ram_region.is_some_and(|ram| ram.size as u64 != bytes) {
+                return fail(Status::InvalidArgument, "the supplied RAM region size must match guest RAM");
+            }
             c.memory = bytes;
+            Status::Ok
+        })
+    }
+}
+
+/// `crate_config_set_ram_region`.
+///
+/// # Safety
+///
+/// As for `crate_config_free`; address must remain mapped and writable until
+/// the machine is freed. crate does not take ownership of or unmap this memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crate_config_set_ram_region(
+    config: *mut Config,
+    address: *mut c_void,
+    size: usize,
+) -> Status {
+    // SAFETY: the caller's contract.
+    unsafe {
+        with(config, |c| {
+            if address.is_null() || size == 0 || size as u64 != c.memory {
+                return fail(
+                    Status::InvalidArgument,
+                    "the supplied RAM region must be non-NULL and exactly the configured guest RAM size",
+                );
+            }
+            // iOS uses 16 KiB pages; reject mappings that cannot safely back guest RAM.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            if page == 0 || (address as usize) % page != 0 || size % page != 0 {
+                return fail(Status::InvalidArgument, "the supplied RAM region is not page-aligned");
+            }
+            c.ram_region = Some(AppRam { address: address as usize, size });
             Status::Ok
         })
     }
