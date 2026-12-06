@@ -13,8 +13,8 @@ use std::thread::{JoinHandle, ThreadId};
 use std::time::Duration;
 
 use crate_core::board::CpuBackend;
-use crate_core::run::{RunControl, StopReason};
 use crate_core::memory::RamBlock;
+use crate_core::run::{RunControl, StopReason};
 use crate_host::disk::{FileDisk, Flush};
 use crate_host::jit::JitRegion;
 use crate_host::ram::BorrowedRam;
