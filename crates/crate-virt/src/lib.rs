@@ -219,7 +219,8 @@ impl VirtMachine {
             Some(ram) => {
                 return Err(Error::InvalidArgument(format!(
                     "host RAM is {} bytes, expected {}",
-                    ram.len(), config.memory
+                    ram.len(),
+                    config.memory
                 )));
             }
             None => Arc::new(AnonymousRam::new(config.memory as usize)?),
