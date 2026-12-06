@@ -405,6 +405,7 @@ fn run(args: Args) -> Result<StopReason> {
     let machine = Arc::new(VirtMachine::new(VirtConfig {
         cpus: args.cpus,
         memory: args.memory_mib << 20,
+        ram: None,
         kernel: args.kernel.clone(),
         raw_kernel: args.raw,
         initrd: args.initrd.clone(),
