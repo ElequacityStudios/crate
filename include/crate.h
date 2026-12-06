@@ -32,7 +32,7 @@ extern "C" {
 #endif
 
 #define CRATE_API_VERSION_MAJOR 0
-#define CRATE_API_VERSION_MINOR 1
+#define CRATE_API_VERSION_MINOR 2
 
 /* The version of the library actually linked: (major << 16) | minor. */
 uint32_t crate_api_version(void);
@@ -97,6 +97,12 @@ crate_status crate_config_set_cpus(crate_config *config, uint32_t count);
 
 /* A multiple of 2 MiB, from 64 MiB up to 63 GiB on virt. */
 crate_status crate_config_set_memory(crate_config *config, uint64_t bytes);
+
+/* Use a writable, page-aligned host mapping as guest RAM instead of allocating
+   anonymous RAM. The mapping must be exactly the configured guest RAM size and
+   remain mapped until crate_machine_free. crate borrows it; it never unmaps it.
+   Intended for iOS memory donated by a companion extension. */
+crate_status crate_config_set_ram_region(crate_config *config, void *address, size_t size);
 
 /* Executable memory for the translator.
  *

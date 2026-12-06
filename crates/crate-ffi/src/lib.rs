@@ -24,7 +24,7 @@ mod machine;
 /// Major version of the C API this library implements.
 pub const API_VERSION_MAJOR: u32 = 0;
 /// Minor version of the C API this library implements.
-pub const API_VERSION_MINOR: u32 = 1;
+pub const API_VERSION_MINOR: u32 = 2;
 
 /// The version of the library actually linked: `(major << 16) | minor`.
 #[unsafe(no_mangle)]

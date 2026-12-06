@@ -66,3 +66,36 @@ unsafe impl RamBlock for AnonymousRam {
         self.len
     }
 }
+
+/// A RAM mapping owned by the embedding application.
+///
+/// crate borrows this mapping; the caller must keep it mapped and writable
+/// until the machine is freed. Dropping this wrapper never unmaps the region.
+pub struct BorrowedRam {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: the application guarantees the mapping remains valid and shared.
+unsafe impl Send for BorrowedRam {}
+// SAFETY: as for Send.
+unsafe impl Sync for BorrowedRam {}
+
+impl BorrowedRam {
+    /// # Safety
+    /// ptr must name a writable, page-aligned mapping of len bytes that remains
+    /// valid until every clone of this block has been dropped.
+    pub unsafe fn new(ptr: *mut u8, len: usize) -> Self {
+        Self { ptr, len }
+    }
+}
+
+// SAFETY: validity, alignment and lifetime are the caller's obligation.
+unsafe impl RamBlock for BorrowedRam {
+    fn as_ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+}
