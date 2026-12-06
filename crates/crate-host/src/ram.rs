@@ -67,7 +67,6 @@ unsafe impl RamBlock for AnonymousRam {
     }
 }
 
-
 /// A RAM mapping owned by the embedding application.
 ///
 /// crate borrows this mapping; the caller must keep it mapped and writable
@@ -93,6 +92,10 @@ impl BorrowedRam {
 
 // SAFETY: validity, alignment and lifetime are the caller's obligation.
 unsafe impl RamBlock for BorrowedRam {
-    fn as_ptr(&self) -> *mut u8 { self.ptr }
-    fn len(&self) -> usize { self.len }
+    fn as_ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
 }
