@@ -307,9 +307,9 @@ pub unsafe extern "C" fn crate_config_set_ram_region(
                     "the supplied RAM region must be non-NULL and exactly the configured guest RAM size",
                 );
             }
-            // iOS uses 16 KiB pages; reject mappings that cannot safely back guest RAM.
-            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-            if page == 0 || (address as usize) % page != 0 || size % page != 0 {
+            // All supported targets use pages no larger than this alignment.
+            const PAGE_ALIGNMENT: usize = 16 * 1024;
+            if (address as usize) % PAGE_ALIGNMENT != 0 || size % PAGE_ALIGNMENT != 0 {
                 return fail(Status::InvalidArgument, "the supplied RAM region is not page-aligned");
             }
             c.ram_region = Some(AppRam { address: address as usize, size });
