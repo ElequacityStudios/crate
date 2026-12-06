@@ -99,6 +99,8 @@ pub struct VirtConfig {
     pub cpus: usize,
     /// Bytes of RAM, a multiple of 2 MiB.
     pub memory: u64,
+    /// Optional host-owned RAM mapping; must cover memory bytes.
+    pub ram: Option<Arc<dyn RamBlock>>,
     pub kernel: PathBuf,
     /// Load the kernel as a raw, position-independent binary at 2 MiB into RAM
     /// rather than parsing it as a Linux Image (for bare-metal payloads such as
@@ -212,7 +214,13 @@ impl VirtMachine {
             initrd.as_ref().map(|i| i.len() as u64),
         )?;
 
-        let ram: Arc<dyn RamBlock> = Arc::new(AnonymousRam::new(config.memory as usize)?);
+        let ram: Arc<dyn RamBlock> = match config.ram.take() {
+            Some(ram) if ram.len() == config.memory as usize => ram,
+            Some(ram) => return Err(Error::InvalidArgument(format!(
+                "host RAM is {} bytes, expected {}", ram.len(), config.memory
+            ))),
+            None => Arc::new(AnonymousRam::new(config.memory as usize)?),
+        };
         let window = (venus == 1)
             .then(|| HostWindow::new(GPU_WINDOW_BASE, GPU_WINDOW_SIZE))
             .transpose()?;
