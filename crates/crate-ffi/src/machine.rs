@@ -14,8 +14,10 @@ use std::time::Duration;
 
 use crate_core::board::CpuBackend;
 use crate_core::run::{RunControl, StopReason};
+use crate_core::memory::RamBlock;
 use crate_host::disk::{FileDisk, Flush};
 use crate_host::jit::JitRegion;
+use crate_host::ram::BorrowedRam;
 use crate_host::slirp::UserNet;
 use crate_jit::backend::Jit;
 use crate_virt::{ConsoleConfig, InputConfig, NetworkConfig, VirtConfig, VirtMachine};
@@ -221,9 +223,16 @@ fn build(config: &Config) -> Result<(VirtMachine, Vec<Arc<AppDisplay>>), Status>
         })
         .collect();
     let (sinks, displays) = display::build(config);
+    let ram: Option<Arc<dyn RamBlock>> = config.ram_region.map(|region| {
+        // SAFETY: crate_config_set_ram_region requires the app to keep this
+        // mapping alive until crate_machine_free.
+        Arc::new(unsafe { BorrowedRam::new(region.address as *mut u8, region.size) })
+            as Arc<dyn RamBlock>
+    });
     let virt = VirtMachine::new(VirtConfig {
         cpus: config.cpus,
         memory: config.memory,
+        ram,
         kernel,
         raw_kernel: false,
         initrd: config.initrd.clone(),
