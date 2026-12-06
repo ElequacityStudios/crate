@@ -216,9 +216,12 @@ impl VirtMachine {
 
         let ram: Arc<dyn RamBlock> = match config.ram.take() {
             Some(ram) if ram.len() == config.memory as usize => ram,
-            Some(ram) => return Err(Error::InvalidArgument(format!(
-                "host RAM is {} bytes, expected {}", ram.len(), config.memory
-            ))),
+            Some(ram) => {
+                return Err(Error::InvalidArgument(format!(
+                    "host RAM is {} bytes, expected {}",
+                    ram.len(), config.memory
+                )));
+            }
             None => Arc::new(AnonymousRam::new(config.memory as usize)?),
         };
         let window = (venus == 1)
@@ -683,6 +686,7 @@ mod tests {
             raw_kernel: false,
             cpus,
             memory,
+            ram: None,
             kernel: "/nonexistent".into(),
             initrd: None,
             cmdline: String::new(),
